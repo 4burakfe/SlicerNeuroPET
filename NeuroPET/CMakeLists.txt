@@ -46,6 +46,7 @@ slicerMacroBuildScriptedModule(
     Resources/Icons/${NEURO_MODULE_NAME}.png
     Resources/Images/banner.jpg
     Resources/Images/logo.png
+    Resources/Castor/handoff.json
     Resources/Images/report_banner.jpg
     # the atlas files that come with the extension (their licenses: Resources/Atlas/LICENSE.txt): the template space
     # (Space/<id>) and the region segmentations (Segmentation/<id>), see NeuroPETLib/neuro.py

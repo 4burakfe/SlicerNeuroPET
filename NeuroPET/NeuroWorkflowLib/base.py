@@ -1719,6 +1719,26 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def anatomy(self):
         return self.node("Anatomy")
 
+    # --- Castor DICOM Browser handoff ----------------------------------------------------------------------
+    # Optional: only Castor calls it (see Resources/Castor/handoff.json), after loading series for this module;
+    # nodesByRole maps the roles of handoff.json to the loaded nodes. Without Castor nothing changes here.
+    def castorHandoff(self, nodesByRole):
+        """Put the series Castor loaded on the Data step ('image': the PET / SPECT, 'anatomy': the CT / MR), as if
+        picked in the selectors (a dynamic series comes with its sequence, a static one as a volume)."""
+        def first(role, selector):
+            types = list(selector.nodeTypes)
+            for node in nodesByRole.get(role) or []:
+                if any(node.IsA(t) for t in types) and not node.IsA("vtkMRMLLabelMapVolumeNode"):
+                    return node
+            return None
+        if self.current != STEP_DATA:
+            self.showStep(STEP_DATA)
+        image, anatomy = first("image", self.sequenceSelector), first("anatomy", self.anatomySelector)
+        if image is not None:
+            self.sequenceSelector.setCurrentNode(image)
+        if anatomy is not None:
+            self.anatomySelector.setCurrentNode(anatomy)
+
     # --- page 1: data --------------------------------------------------------------------------------
     @staticmethod
     def _nodeSelector(nodeTypes, toolTip):

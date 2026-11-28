@@ -1,0 +1,85 @@
+{
+  "castorHandoff": 1,
+  "program": "Mergen",
+  "logo": "../Images/logo.png",
+  "apps": [
+    {
+      "id": "mergen.static",
+      "title": "Static PET/SPECT",
+      "module": "StaticNeuroPET",
+      "priority": 50,
+      "boost": [
+        {
+          "text": "brain|beyin|neuro|n[oö]ro|\\bhead\\b|kafa|cerebr|krani|amyloid|amiloid|\\bpib\\b|florbeta|flutemeta|\\btau\\b|mk-?6240|datscan|ioflupane|fp-?cit|trodat|hmpao|\\becd\\b|bicisate|f-?dopa|raclopride|flumazenil",
+          "score": 40
+        }
+      ],
+      "roles": [
+        {
+          "role": "image",
+          "required": true,
+          "match": {
+            "modality": [
+              "PT",
+              "NM"
+            ],
+            "kind": [
+              "pet-static",
+              "spect"
+            ],
+            "text": "brain|beyin|neuro|n[oö]ro|\\bhead\\b|kafa|cerebr|krani|amyloid|amiloid|\\bpib\\b|florbeta|flutemeta|\\btau\\b|mk-?6240|datscan|ioflupane|fp-?cit|trodat|hmpao|\\becd\\b|bicisate|f-?dopa|raclopride|flumazenil",
+            "notText": "\\bmip\\b|screen ?(shot|capture)|secondary capture|\\breport\\b|rapor|dose ?(info|report)|protocol|scout|topogram|localizer|surview"
+          }
+        },
+        {
+          "role": "anatomy",
+          "match": {
+            "modality": [
+              "CT",
+              "MR"
+            ],
+            "notText": "scout|topogram|localizer|surview|\\bdose\\b|report|rapor|screen"
+          }
+        }
+      ],
+      "handoff": "castorHandoff"
+    },
+    {
+      "id": "mergen.dynamic",
+      "title": "Dynamic PET",
+      "module": "DynamicNeuroPET",
+      "priority": 45,
+      "boost": [
+        {
+          "text": "brain|beyin|neuro|n[oö]ro|\\bhead\\b|kafa|cerebr|krani|amyloid|amiloid|\\bpib\\b|florbeta|flutemeta|\\btau\\b|mk-?6240|datscan|ioflupane|fp-?cit|trodat|hmpao|\\becd\\b|bicisate|f-?dopa|raclopride|flumazenil",
+          "score": 40
+        }
+      ],
+      "roles": [
+        {
+          "role": "image",
+          "required": true,
+          "match": {
+            "modality": [
+              "PT"
+            ],
+            "kind": [
+              "pet-dynamic"
+            ]
+          }
+        },
+        {
+          "role": "anatomy",
+          "match": {
+            "modality": [
+              "CT",
+              "MR"
+            ],
+            "notText": "scout|topogram|localizer|surview|\\bdose\\b|report|rapor|screen"
+          }
+        }
+      ],
+      "handoff": "castorHandoff"
+    }
+  ]
+}
