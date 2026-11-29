@@ -1080,9 +1080,24 @@ def subjectCount(folder, header):
 DEFAULT_ROOT_PARTS = ("NeuroPET", "Databases")
 
 
+def bundledRootFolder():
+    """<NeuroPET module>/Resources/Databases when it holds at least one entry (databases shipped with the module, as in
+    the Castor client installers), else None."""
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Resources", "Databases")
+    try:
+        return folder if os.path.isdir(folder) and os.listdir(folder) else None
+    except OSError:
+        return None
+
+
 def defaultRootFolder(home=None):
-    """The database folder used while none is picked: ~/NeuroPET/Databases (in the home folder, so not in a synced
-    Documents folder; the databases take about 250 MB each)."""
+    """The database folder used while none is picked: the databases bundled in the module (Resources/Databases) when
+    there are any and no home is given, else ~/NeuroPET/Databases (in the home folder, so not in a synced Documents
+    folder; the databases take about 250 MB each)."""
+    if home is None:
+        bundled = bundledRootFolder()
+        if bundled:
+            return bundled
     return os.path.join(home or os.path.expanduser("~"), *DEFAULT_ROOT_PARTS)
 
 
