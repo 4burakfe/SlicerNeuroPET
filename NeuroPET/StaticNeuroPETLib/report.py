@@ -469,8 +469,28 @@ class ReportMixin:
             raise RuntimeError("Open a Slicer DICOM database first (DICOM module).")
         return database
 
+    @staticmethod
+    def _importToCastor(paths):
+        """Castor DICOM Browser installed and in use: the files go into Castor (copied; sent on to a paired Pollux
+        when set there). False without Castor (or when it is switched off): the Slicer DICOM database is used."""
+        try:
+            import CastorDICOMBrowser
+        except ImportError:
+            return False
+        save = getattr(CastorDICOMBrowser, "saveDicomFiles", None)
+        if save is None:
+            return False
+        try:
+            return save(paths, "Mergen") is not None
+        except Exception as error:
+            logging.warning(f"Neuro: Castor could not take the DICOM files ({error}); using the DICOM database")
+            return False
+
     def _importDicom(self, paths, uids):
-        """The files copied into the Slicer DICOM database (its own folder: the files given may be temporary)."""
+        """The files copied into the Slicer DICOM database (its own folder: the files given may be temporary).
+        With Castor in use they go into Castor instead (Castor keeps its own copy)."""
+        if self._importToCastor(paths):
+            return
         database = self._dicomDatabase()
         indexer = ctk.ctkDICOMIndexer()
         for path in paths:
