@@ -3923,6 +3923,20 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         except Exception:
             logging.exception("Neuro: could not show the Data step after scene close")
         self._refreshLater()
+        qt.QTimer.singleShot(0, NeuroWorkflowWidget._leaveDualReviewLayout)
+
+    @staticmethod
+    def _leaveDualReviewLayout():
+        """A dual monitor review layout still shown after the scene was closed (e.g. given back by another module's
+        layout restore): Four-Up, so its Monitor 2 window closes too. The next review builds it again."""
+        try:
+            from NeuroPETLib import neuroreview as nr
+            layoutManager = slicer.app.layoutManager()
+            if (layoutManager is not None and layoutManager.layout in nr.DUAL_LAYOUTS
+                    and not slicer.mrmlScene.IsImporting()):
+                layoutManager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
+        except Exception:
+            logging.exception("Neuro: could not close the Monitor 2 window after scene close")
 
     # --- the workflow saved with the scene (NeuroWorkflowLib.scenestate) ------------------------------
     # {layout ID: step} of a scene saved before the step was kept: the step of the layout it was saved in

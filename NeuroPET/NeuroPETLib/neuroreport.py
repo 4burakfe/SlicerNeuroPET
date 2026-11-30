@@ -707,6 +707,20 @@ def _qt():
 
 REPORT_SERIES = ("Mergen Neuro PET report", 900)            # (series description, series number)
 SCREENSHOT_SERIES = ("Mergen Neuro PET screenshots", 901)
+SERIES_NAME_PROGRAM = "Mergen"                              # default series names: "Mergen Report - 30.11.26 23.04"
+SERIES_NAME_TIME_FORMAT = "%d.%m.%y %H.%M"
+
+
+def defaultSeriesName(what, now=None, program=SERIES_NAME_PROGRAM):
+    """The series name offered when saving as DICOM: 'Mergen Screenshot - 30.11.26 23.04'."""
+    now = now or datetime.datetime.now()
+    return cleanSeriesName(f"{program} {what} - {now.strftime(SERIES_NAME_TIME_FORMAT)}")
+
+
+def cleanSeriesName(text):
+    """A series description DICOM accepts: one line, no backslash, at most 64 characters."""
+    text = re.sub(r"\s+", " ", str(text or "").replace("\\", "/")).strip()
+    return text[:64].rstrip()
 
 
 def _reportDataset(path, sopClass, patient, dicom, studyUID, sourceUIDs, seriesUID, number, series=REPORT_SERIES):
@@ -795,7 +809,7 @@ def writeDicomImages(paths, pngPaths, title, patient, dicom, studyUID, sourceUID
         doc.ConversionType = "WSD"
         doc.ImageType = ["DERIVED", "SECONDARY"]
         doc.DerivationDescription = title
-        doc.ImageComments = (f"{title}, page {number} of {len(pngPaths)}" if series == REPORT_SERIES
+        doc.ImageComments = (f"{title}, page {number} of {len(pngPaths)}" if series[1] == REPORT_SERIES[1]
                              else f"{title} {number}")
         doc.BurnedInAnnotation = "YES"
         doc.PatientOrientation = ""

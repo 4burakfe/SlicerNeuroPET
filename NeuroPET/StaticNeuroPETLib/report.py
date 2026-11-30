@@ -571,9 +571,36 @@ class ReportMixin:
             qt.QDesktopServices.openUrl(qt.QUrl.fromLocalFile(path))
         return path
 
-    def _saveDicomReport(self, title, render, reportTitle, label):
+    @staticmethod
+    def _askSeriesName(title, what):
+        """The DICOM series name (series description) for a save, asked with a default such as
+        'Mergen Report - 30.11.26 23.04'; the default when left empty, None when cancelled."""
+        default = rp.defaultSeriesName(what)
+        dialog = qt.QInputDialog(slicer.util.mainWindow())
+        dialog.setWindowTitle(title)
+        dialog.setLabelText("Series name (series description):")
+        dialog.setTextValue(default)
+        dialog.resize(max(dialog.sizeHint.width(), 460), dialog.sizeHint.height())
+        if not dialog.exec_():
+            return None
+        return rp.cleanSeriesName(dialog.textValue()) or default
+
+    def castorSave(self, kind, seriesName):
+        """Castor's toolbar (Save screenshot / scene as DICOM, handoff.json "save"): the screenshot is saved here,
+        the scene is left to Castor (False). Not used without Castor."""
+        if kind == "screenshot":
+            self.onScreenshotDicom(seriesName=seriesName)
+            return True
+        return False
+
+    def _saveDicomReport(self, title, render, reportTitle, label, what="Report", seriesName=None):
         """A report's pages as secondary capture images in the image's study, into the DICOM database;
-        render(path, work, patient, study, scan, comparison, imageFolder) draws the pages as PNG files."""
+        render(path, work, patient, study, scan, comparison, imageFolder) draws the pages as PNG files. The
+        series name is asked first (seriesName given: not asked)."""
+        seriesName = seriesName or self._askSeriesName(title, what)
+        if not seriesName:
+            return False
+        series = (seriesName, rp.REPORT_SERIES[1])
         qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
         try:
             self._dicomDatabase()
@@ -583,7 +610,8 @@ class ReportMixin:
                 os.makedirs(pageFolder)
                 images = render(None, work, patient, study, scan, comparison, imageFolder=pageFolder)
                 paths = [os.path.join(work, f"page{number}.dcm") for number in range(1, len(images) + 1)]
-                uids = rp.writeDicomImages(paths, images, reportTitle, patient, dicom, studyUID, sourceUIDs)
+                uids = rp.writeDicomImages(paths, images, reportTitle, patient, dicom, studyUID, sourceUIDs,
+                                           series=series)
                 self._importDicom(paths, uids)
         except Exception as error:
             logging.exception("Neuro: could not save the DICOM report")
@@ -592,8 +620,8 @@ class ReportMixin:
         finally:
             qt.QApplication.restoreOverrideCursor()
         pages = len(uids)
-        message = (f"DICOM report ({pages} page{'s' if pages != 1 else ''}) added to the DICOM database "
-                   f"(series {rp.REPORT_SERIES[1]}, \"{rp.REPORT_SERIES[0]}\").")
+        message = (f"DICOM report ({pages} page{'s' if pages != 1 else ''}) saved as series \"{seriesName}\" "
+                   f"(number {rp.REPORT_SERIES[1]}).")
         label.text = message
         slicer.util.showStatusMessage(message, 5000)
         return True
@@ -636,23 +664,30 @@ class ReportMixin:
         qt.QApplication.clipboard().setImage(self._sideBySide(images))
         slicer.util.showStatusMessage("Screenshot copied to the clipboard.", 3000)
 
-    def onScreenshotDicom(self):
+    def onScreenshotDicom(self, seriesName=None):
         """The views on screen as Secondary Capture images in the PET's study (one image per window), straight into
-        the DICOM database; the screenshots of one PET go into one series."""
+        the DICOM database (Castor when in use). The series name is asked first; the same name as the last
+        screenshot of this PET adds to that series, another name starts a new series."""
         title = "DICOM screenshot"
         images = self._screenImages()
         if not images:
             slicer.util.warningDisplay("No views to capture.", windowTitle=title)
             return
+        seriesName = seriesName or self._askSeriesName("Save screenshot as DICOM", "Screenshot")
+        if not seriesName:
+            return
+        images = self._screenImages() or images      # again: the views as they are after the dialog closed
         qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
         try:
             self._dicomDatabase()
             volume, patient, _, _, _, dicom, studyUID, sourceUIDs = self._dicomTarget()
             seriesKey, countKey = NEURO_PREFIX + "ScreenshotSeriesUID", NEURO_PREFIX + "ScreenshotCount"
+            nameKey = NEURO_PREFIX + "ScreenshotSeriesName"
             seriesUID = volume.GetAttribute(seriesKey)
-            if not seriesUID:
+            if not seriesUID or volume.GetAttribute(nameKey) != seriesName:
                 from pydicom.uid import generate_uid
                 seriesUID = generate_uid()
+                volume.SetAttribute(countKey, "0")
             first = int(volume.GetAttribute(countKey) or 0) + 1
             with tempfile.TemporaryDirectory() as work:
                 pngs, paths = [], []
@@ -663,10 +698,12 @@ class ReportMixin:
                     pngs.append(png)
                     paths.append(os.path.join(work, f"shot{index + 1}.dcm"))
                 uids = rp.writeDicomImages(paths, pngs, "Screenshot", patient, dicom, studyUID, sourceUIDs,
-                                           series=rp.SCREENSHOT_SERIES, seriesUID=seriesUID, firstNumber=first,
+                                           series=(seriesName, rp.SCREENSHOT_SERIES[1]), seriesUID=seriesUID,
+                                           firstNumber=first,
                                            pixelSpacingMm=None)
                 self._importDicom(paths, uids)
             volume.SetAttribute(seriesKey, seriesUID)
+            volume.SetAttribute(nameKey, seriesName)
             volume.SetAttribute(countKey, str(first + len(uids) - 1))
         except Exception as error:
             logging.exception("Static Neuro: could not save the DICOM screenshot")
@@ -674,5 +711,5 @@ class ReportMixin:
             return
         finally:
             qt.QApplication.restoreOverrideCursor()
-        slicer.util.showStatusMessage(f"Screenshot added to the DICOM database (series {rp.SCREENSHOT_SERIES[1]}, "
-                                      f"\"{rp.SCREENSHOT_SERIES[0]}\").", 5000)
+        slicer.util.showStatusMessage(f"Screenshot saved as DICOM, series \"{seriesName}\" "
+                                      f"(number {rp.SCREENSHOT_SERIES[1]}).", 5000)

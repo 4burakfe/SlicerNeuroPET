@@ -2,6 +2,7 @@
   "castorHandoff": 1,
   "program": "Mergen",
   "logo": "../Images/logo.png",
+  "save": {"program": "Mergen", "modules": ["StaticNeuroPET", "DynamicNeuroPET"], "method": "castorSave"},
   "apps": [
     {
       "id": "mergen.static",

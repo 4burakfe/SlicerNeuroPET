@@ -499,7 +499,8 @@ class DynamicReportMixin:
             return self._renderModelingReport(path, work, modeling, extraIds, patient, study, scan, comparison,
                                               imageFolder=imageFolder)
         if asDicom:
-            self._saveDicomReport("DICOM " + title.lower(), render, MODELING_REPORT_TITLE, label)
+            self._saveDicomReport("DICOM " + title.lower(), render, MODELING_REPORT_TITLE, label,
+                                  what="Modeling Report")
             return
         patient, study, scan, dicom = self._reportSubject()
         comparison = {}
