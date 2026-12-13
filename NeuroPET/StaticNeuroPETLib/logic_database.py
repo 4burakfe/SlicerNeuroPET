@@ -66,8 +66,7 @@ class DatabaseLogicMixin(DatabaseFolderLogicMixin):
             suvFile, suvrFile = normaldb.subjectFileNames(subjectId)
             os.makedirs(os.path.join(folder, normaldb.subjectDir(subjectId)), exist_ok=True)
             for node, relative in ((suvNode, suvFile), (suvrNode, suvrFile)):
-                if not slicer.util.saveNode(node, os.path.join(folder, relative)):
-                    raise RuntimeError(f"Could not write {relative}")
+                self._saveReplacing(node, folder, relative)
             anatomyFile = ""
             if anatomy is not None:
                 contrast = contrast or self.anatomyContrast(anatomy)[0] or "T1"
@@ -76,8 +75,7 @@ class DatabaseLogicMixin(DatabaseFolderLogicMixin):
                 anatomyNode.SetIJKToRASMatrix(_vtkMatrix(_ijkToRas(gridNode)))
                 anatomyNode.SetAndObserveImageData(self.resampleKeepingAir(anatomy, dims, _ijkToRas(gridNode)))
                 anatomyFile = normaldb.anatomyFileName(subjectId, contrast)
-                if not slicer.util.saveNode(anatomyNode, os.path.join(folder, anatomyFile)):
-                    raise RuntimeError(f"Could not write {anatomyFile}")
+                self._saveReplacing(anatomyNode, folder, anatomyFile)
         finally:
             for node in nodes:
                 if node is not None and scene.IsNodePresent(node):
@@ -126,6 +124,24 @@ class DatabaseLogicMixin(DatabaseFolderLogicMixin):
         normaldb.addSubject(folder, row, normalization, replace)
         logging.info(f"Static Neuro: '{subjectId}' added to {folder} (reference mean {mean:.4g})")
         return row
+
+    @staticmethod
+    def _saveReplacing(node, folder, relative):
+        """Save a node to folder/relative, replacing the file there: the old file is moved aside first
+        (normaldb.setAside, retried while another program holds it) so that Slicer never has to replace a file in
+        use, which could freeze it; put back when the write fails."""
+        path = os.path.join(folder, relative)
+        normaldb.removeTempWrites(os.path.dirname(path))
+        aside = normaldb.setAside(path)
+        try:
+            written = slicer.util.saveNode(node, path)
+        except Exception:
+            normaldb.putBack(aside, path)
+            raise
+        if not written:
+            normaldb.putBack(aside, path)
+            raise RuntimeError(f"Could not write {relative}")
+        normaldb.dropAside(aside)
 
     # --- the native images of a normal database -------------------------------------------------------
     @staticmethod

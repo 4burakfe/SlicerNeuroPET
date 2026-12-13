@@ -13,6 +13,7 @@ set(NEURO_LIB_SCRIPTS
   NeuroPETLib/banner.py
   NeuroPETLib/credits.py
   NeuroPETLib/dbdownload.py
+  NeuroPETLib/dbfilter.py
   NeuroPETLib/dynamicneuro.py
   NeuroPETLib/neuro.py
   NeuroPETLib/neuroreport.py
@@ -21,6 +22,7 @@ set(NEURO_LIB_SCRIPTS
   NeuroPETLib/peel.py
   NeuroPETLib/ssp.py
   NeuroPETLib/staticneuro.py
+  NeuroPETLib/synreg.py
   NeuroPETLib/templatebuild.py
   )
 
@@ -34,6 +36,7 @@ set(NEURO_WORKFLOW_LIB_SCRIPTS
   NeuroWorkflowLib/dyntoolbar.py
   NeuroWorkflowLib/database.py
   NeuroWorkflowLib/scenestate.py
+  NeuroWorkflowLib/steplist.py
   )
 
 slicerMacroBuildScriptedModule(

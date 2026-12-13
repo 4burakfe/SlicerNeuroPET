@@ -624,7 +624,12 @@ def batchNormalization(norm, defaultTemplate, defaultEngine, engineDefaults, pet
     return {"method": method, "template": template, "engine": engine,
             "linear": norm.get("linear") or linear,
             "deformable": deformable if norm.get("deformable") is None else bool(norm["deformable"]),
-            "brainMask": masked if norm.get("brainMask") is None else bool(norm["brainMask"])}
+            "brainMask": masked if norm.get("brainMask") is None else bool(norm["brainMask"]),
+            # the SyN (ANTs) step: only when the database asks for it (Burak 2026-12-10)
+            "syn": bool(norm.get("syn")),
+            # resolution, quality, B-spline grid, SyN strength / resolution: the database's, else the module's
+            # defaults (None / '')
+            **{key: norm.get(key) for key in normaldb.NORM_DETAIL_KEYS}}
 
 
 def anatomyTemplateKey(planTemplate, contrast):

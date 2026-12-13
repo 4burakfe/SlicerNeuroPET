@@ -550,12 +550,10 @@ class ReviewPageMixin:
         if header is not None:
             automatic, why = nr.patientGroup(header, age)
             names = {k: (name, n) for k, name, n in nr.statisticsGroups(header)}
-            title = names.get(automatic, (automatic, None))[0]
-            title = normaldb.MASTER_TITLE if automatic == normaldb.MASTER else title
+            title = nr.groupTitle(automatic, names.get(automatic, (automatic, None))[0])
             self.groupCombo.addItem(f"Automatic: {title} ({why})", "")
             for k, (name, n) in names.items():
-                self.groupCombo.addItem((normaldb.MASTER_TITLE if k == normaldb.MASTER else f"Age group {name}")
-                                        + (f" (n = {n})" if n else ""), k)
+                self.groupCombo.addItem(nr.groupTitle(k, name) + (f" (n = {n})" if n else ""), k)
         index = self.groupCombo.findData(current) if chosen and current else -1
         self.groupCombo.setCurrentIndex(max(0, index))
         self.groupCombo.blockSignals(False)
@@ -641,7 +639,7 @@ class ReviewPageMixin:
         try:
             result = self.logic.reviewData(volume, segmentation, folder if header is not None else None, header,
                                            groupKey, self.atlas, referenceId, self._locked(), progress,
-                                           meanMask=bool(self.meanMaskCheck.checked))
+                                           meanMask=bool(self.meanMaskCheck.checked), age=age)
             if result is not None:
                 result = self._adjustReviewResult(result)
             if result is not None:
@@ -677,7 +675,10 @@ class ReviewPageMixin:
         lines = []
         if header is not None:
             group = next((name for k, name, _ in nr.statisticsGroups(header) if k == groupKey), groupKey)
-            lines.append(f"Compared with {normaldb.MASTER_TITLE if groupKey == normaldb.MASTER else group} "
+            title = nr.groupTitle(groupKey, group)
+            if groupKey == normaldb.AGE_REGRESSION:
+                title += (f" at age {age:g} (prediction interval)" if age is not None else " at the mean age")
+            lines.append(f"Compared with {title} "
                          f"(n = {result.get('n')}); patient smoothed {result['fwhm']:g} mm FWHM like the normals.")
             lines.append(f"Regional normal values: {result['source']}.")
         if result.get("referenceMean"):

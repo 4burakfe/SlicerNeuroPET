@@ -42,7 +42,7 @@ if globals().get("__file__") and _MODULE_DIR not in sys.path:
 from NeuroPETLib import requireBaseExtension  # noqa: E402
 requireBaseExtension()     # the PET4D extension's modules (DICOMGatedDynamicPET folder) on sys.path
 from DICOMGatedDynamicPETLib import dynamicviews  # noqa: E402
-from NeuroPETLib import credits, dbdownload, neuro, normaldb  # noqa: E402
+from NeuroPETLib import credits, dbdownload, dbfilter, neuro, normaldb  # noqa: E402
 from NeuroPETLib import neuroreview as nr  # noqa: E402
 from NeuroPETLib import ssp  # noqa: E402
 from NeuroPETLib import staticneuro as sn  # noqa: E402
@@ -52,13 +52,26 @@ from NeuroPETLib.banner import MergenBanner  # noqa: E402
 SETTINGS_ROOT = "DICOMGatedDynamicPET/NeuroDatabase/RootFolder"
 SETTINGS_BATCH_FOLDER = "DICOMGatedDynamicPET/NeuroDatabase/BatchFolder"
 COLUMNS = (("name", "Name"), ("kind", "Type"), ("modality", "Modality"), ("nuclide", "Nuclide"), ("tracer", "Tracer"),
-           ("subjects", "Subjects"), ("reference", "Reference region"), ("ageGroups", "Age groups"),
-           ("statistics", "Mean / SD"), ("version", "Version"), ("created", "Created"))
+           ("subjects", "Subjects"), ("reference", "Reference region"), ("registration", "Registration"),
+           ("segmentation", "Segmentation"), ("ageModel", "Age effect"), ("statistics", "Mean / SD"),
+           ("version", "Version"), ("created", "Created"))
 DYNAMIC_COLUMNS = (("name", "Name"), ("kind", "Type"), ("nuclide", "Nuclide"), ("tracer", "Tracer"),
                    ("model", "Model and maps"), ("subjects", "Subjects"), ("reference", "Reference region"),
-                   ("ageGroups", "Age groups"), ("statistics", "Mean / SD"), ("version", "Version"),
+                   ("registration", "Registration"), ("ageGroups", "Age groups"), ("statistics", "Mean / SD"), ("version", "Version"),
                    ("created", "Created"))
 DEFAULT_SMOOTHING_MM = 8.0
+
+
+def _antsReady(folder):
+    """False when the database's normalization has the SyN step and ANTsPy is missing and not installed now."""
+    try:
+        syn = bool((normaldb.readHeader(folder).get("normalization") or {}).get("syn"))
+    except Exception:
+        syn = False
+    if not syn:
+        return True
+    from NeuroWorkflowLib.base import ensureAnts
+    return ensureAnts()
 
 
 class NeuroPETDatabaseManager(ScriptedLoadableModule):
@@ -295,10 +308,14 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
             return self._computeDynamicStatistics(folder, header, subjects, progress)
         mapKey = normaldb.subjectMapKey(header)
         groups = normaldb.statisticsGroups(header, subjects)
-        notes = [f"Age group '{g['name']}': {len(g['ids'])} subject(s), no mean / SD maps (2 needed)."
-                 for k, g in groups.items() if k != normaldb.MASTER and len(g["ids"]) < 2]
-        groups = {k: g for k, g in groups.items() if len(g["ids"]) >= 2}
-        accumulators = {k: normaldb.RunningStatistics() for k in groups}
+        notes = [(f"Age group '{g['name']}'" if k != normaldb.AGE_REGRESSION else "Age regression")
+                 + f": {len(g['ids'])} subject(s) with an age, no maps ({normaldb.groupMinimum(g)} needed)."
+                 for k, g in groups.items() if k != normaldb.MASTER and len(g["ids"]) < normaldb.groupMinimum(g)]
+        groups = {k: g for k, g in groups.items() if len(g["ids"]) >= normaldb.groupMinimum(g)}
+        if normaldb.AGE_REGRESSION in groups and len(groups[normaldb.AGE_REGRESSION]["ids"]) < len(subjects):
+            notes.append(f"Age regression: {len(subjects) - len(groups[normaldb.AGE_REGRESSION]['ids'])} subject(s) "
+                         f"without an age left out.")
+        accumulators = {k: normaldb.groupAccumulator(g) for k, g in groups.items()}
         membership = {}
         for key, group in groups.items():
             for subjectId in group["ids"]:
@@ -308,7 +325,8 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
         if regionNote:
             notes.append(regionNote)
         regionValues = {}
-        sspAccumulators = {k: normaldb.RunningStatistics() for k in groups} if surface is not None else None
+        sspAccumulators = ({k: normaldb.groupAccumulator(g) for k, g in groups.items()} if surface is not None
+                           else None)
         # the brain the 3D-SSP rays stop at: the union of the regions, on the grid of the subjects' maps
         brain = nr.unionMask(masks, next(iter(masks.values())).shape) if masks and surface is not None else None
         geometry = None
@@ -338,7 +356,7 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
                 smoothed = normaldb.smoothMap(slicer.util.arrayFromVolume(node), fwhm,
                                               tuple(float(x) for x in node.GetSpacing())[::-1])
                 for key in membership.get(subject["id"], []):
-                    accumulators[key].add(smoothed)
+                    accumulators[key].add(smoothed, subject["id"])
                 if sspAccumulators is not None:      # 3D-SSP: the smoothed map projected on the regions' surface
                     if brain is not None and brain.shape != smoothed.shape:
                         notes.append(f"No 3D-SSP projections: subject '{subject['id']}' is not on the grid of the "
@@ -348,7 +366,7 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
                         projected = ssp.project(smoothed, _ijkToRasOf(node), surface["points"], surface["normals"],
                                                 mask=brain)
                         for key in membership.get(subject["id"], []):
-                            sspAccumulators[key].add(projected)
+                            sspAccumulators[key].add(projected, subject["id"])
             finally:
                 slicer.mrmlScene.RemoveNode(node)
         # the maps are written beside the old ones first (a failure leaves the database as it was), then the
@@ -360,7 +378,10 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
             output.SetIJKToRASMatrix(geometry)
             for key, group in groups.items():
                 files = {}
-                for which, array in (("mean", accumulators[key].mean()), ("sd", accumulators[key].sd())):
+                arrays = [("mean", accumulators[key].mean()), ("sd", accumulators[key].sd())]
+                if key == normaldb.AGE_REGRESSION:      # intercept at the mean age, residual SD, slope / year, R^2
+                    arrays += [("slope", accumulators[key].slope()), ("r2", accumulators[key].r2())]
+                for which, array in arrays:
                     relative = normaldb.statsFileName(key, which)
                     pending = normaldb.statsFileName(key, which, ".pending.nii.gz")
                     slicer.util.updateVolumeFromArray(output, array)
@@ -371,6 +392,8 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
                 ages = [s.get("age") for s in subjects if s["id"] in set(group["ids"])]
                 written[key] = {"name": group["name"], "n": accumulators[key].n, **files,
                                 "ages": normaldb.ageSummary(ages)}
+                if key == normaldb.AGE_REGRESSION:
+                    written[key]["model"] = accumulators[key].model()
         except Exception:
             for pending, _ in pendingFiles:
                 if os.path.isfile(os.path.join(folder, pending)):
@@ -384,10 +407,10 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
         for pending, relative in pendingFiles:
             os.replace(os.path.join(folder, pending), os.path.join(folder, relative))
         for key, entry in (old.get("groups") or {}).items():
-            if key not in written:
-                for which in ("mean", "sd"):
-                    path = os.path.join(folder, entry.get(which) or "")
-                    if entry.get(which) and os.path.isfile(path):
+            for which in normaldb.GROUP_FILE_KEYS:
+                if entry.get(which) and entry[which] != (written.get(key) or {}).get(which):
+                    path = os.path.join(folder, entry[which])
+                    if os.path.isfile(path):
                         os.remove(path)
         if old.get("computed"):
             header["version"] = int(header.get("version") or 1) + 1
@@ -400,8 +423,16 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
             nr.writeJson(regionsFile, nr.regionsDocument(statistics, mapKey, header.get("version", 1), settings,
                                                          nr.masksSignature(masks)))
             header["statistics"]["regions"] = nr.REGIONS_FILE
+            table = nr.regressionTable(statistics)
+            if table:       # the regional age regression as a table (slope per decade, R^2, p, residual SD)
+                with open(os.path.join(folder, nr.REGRESSION_TABLE_FILE), "w", encoding="utf-8") as stream:
+                    stream.write(table)
+                header["statistics"]["regressionTable"] = nr.REGRESSION_TABLE_FILE
         elif os.path.isfile(regionsFile):
             os.remove(regionsFile)
+        if not header["statistics"].get("regressionTable") and os.path.isfile(
+                os.path.join(folder, nr.REGRESSION_TABLE_FILE)):
+            os.remove(os.path.join(folder, nr.REGRESSION_TABLE_FILE))
         # the regions themselves (a segmentation), for the Regions step of everyone using the database
         pending = os.path.join(folder, nr.REGIONS_SEGMENTATION_PENDING)
         stored = os.path.join(folder, nr.REGIONS_SEGMENTATION_FILE)
@@ -419,7 +450,10 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
         sspFile = os.path.join(folder, ssp.SSP_FILE)
         if sspAccumulators is not None:
             sspGroups = {k: {"mean": a.mean(), "sd": a.sd(), "n": a.n, "name": groups[k]["name"]}
-                         for k, a in sspAccumulators.items() if a.n >= 2}
+                         for k, a in sspAccumulators.items() if a.n >= normaldb.groupMinimum(groups[k])}
+            if normaldb.AGE_REGRESSION in sspGroups:
+                accumulator = sspAccumulators[normaldb.AGE_REGRESSION]
+                sspGroups[normaldb.AGE_REGRESSION].update(slope=accumulator.slope(), model=accumulator.model())
             ssp.write(sspFile, surface, sspGroups, {"depthMm": ssp.DEPTH_MM, "stepMm": ssp.STEP_MM,
                                                     "clipToBrain": True, "surface": ssp.SURFACE_VERSION,
                                                     "fwhmMm": fwhm,
@@ -686,7 +720,7 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
                 # the regions with every CerebrA structure (not hollow when the region atlas leaves some out)
                 hull = logic.brainHull(nr.unionMask(masks, shape), atlas, gridNode)
                 surface = logic.reviewSurface(hull, gridNode, hemispheres=ssp.hemisphereMasks(
-                    masks, shape, _ijkToRasOf(gridNode)))
+                    masks, shape, _ijkToRasOf(gridNode), hull=hull))
             except Exception as error:
                 logging.exception("Neuro DB: could not make the 3D-SSP surface")
                 return masks, None, f"No 3D-SSP projections: the surface could not be made ({error})."
@@ -917,20 +951,42 @@ class HeaderForm:
         normForm.addRow(self.templateCredits)
         self.normEngineCombo = choiceCombo(normaldb.NORM_ENGINES)
         normForm.addRow("Registration:", self.normEngineCombo)
-        self.normLinearCombo = choiceCombo(normaldb.NORM_LINEAR)
-        normForm.addRow("Linear stage:", self.normLinearCombo)
+        # (Burak 2026-12-10) the registration steps as on the Normalization page (Rigid, Rigid + scale, Rigid +
+        # scale + skew, Affine, B-spline, SyN), kept as "linear" (chain), "deformable" and "syn"
+        from NeuroWorkflowLib.steplist import StepListEditor
+        self.normStepEditor = StepListEditor(optional=True)
+        normForm.addRow("Steps:", self.normStepEditor.widget)
         yesNo = (("", "Not specified"), ("yes", "Yes"), ("no", "No"))
-        self.normDeformableCombo = choiceCombo(yesNo)
-        normForm.addRow("Deformable stage:", self.normDeformableCombo)
+        # (Burak 2026-12-10) the iterative engine's details and SyN's, each optional
+        notGiven = (("", "Not specified"),)
+        self.normSpacingCombo = choiceCombo(notGiven + normaldb.NORM_SPACINGS)
+        self.normSpacingCombo.toolTip = "Resolution of the last level of the linear stages (iterative engine)"
+        normForm.addRow("Final resolution:", self.normSpacingCombo)
+        self.normQualityCombo = choiceCombo(notGiven + normaldb.NORM_QUALITIES)
+        self.normQualityCombo.toolTip = "Sample points of the metric in every stage (iterative engine)"
+        normForm.addRow("Quality:", self.normQualityCombo)
+        self.normGridCombo = choiceCombo(notGiven + normaldb.NORM_GRIDS)
+        self.normGridCombo.toolTip = "Control-point spacing of the B-spline step"
+        normForm.addRow("B-spline grid:", self.normGridCombo)
+        self.normSynPresetCombo = choiceCombo(notGiven + normaldb.NORM_SYN_PRESETS)
+        self.normSynPresetCombo.toolTip = "How far the SyN step may bend the image (Gentle / Standard / Strong)"
+        normForm.addRow("SyN strength:", self.normSynPresetCombo)
+        self.normSynSpacingCombo = choiceCombo(notGiven + normaldb.NORM_SYN_SPACINGS)
+        self.normSynSpacingCombo.toolTip = "Voxel size the SyN step works on"
+        normForm.addRow("SyN resolution:", self.normSynSpacingCombo)
+        self.normStepEditor.onChanged = self._updateNormDetails
+        self._updateNormDetails()
         self.normMaskCombo = choiceCombo(yesNo)
         normForm.addRow("Skull-stripped template:", self.normMaskCombo)
         self.normMethodCombo.connect("currentIndexChanged(int)", lambda i: self._updateNormTemplate())
         self._updateNormTemplate()
         outer.addWidget(normBox)
 
+        effectBox = qt.QGroupBox("Age effect" if not predefined else "Mean / SD maps and age effect")
+        effectLayout = qt.QVBoxLayout(effectBox)
         ageBox = qt.QGroupBox("Age groups" if not predefined else "Mean / SD maps")
         ageLayout = qt.QVBoxLayout(ageBox)
-        self.ageCheck = qt.QCheckBox("Stratify by age")
+        self.ageCheck = qt.QCheckBox("Also stratify patients by age groups")
         self.ageCheck.toolTip = ("Separate mean / SD maps per age group (ages in years, both ends inclusive, "
                                  "empty max: open). The master mean / SD of all subjects is always made.")
         ageLayout.addWidget(self.ageCheck)
@@ -950,7 +1006,27 @@ class HeaderForm:
         rowButtons.addWidget(self.removeGroupButton)
         rowButtons.addStretch(1)
         ageLayout.addLayout(rowButtons)
-        outer.addWidget(ageBox)
+        effectLayout.addWidget(ageBox)
+        regressionBox = qt.QGroupBox("Age regression")
+        regressionLayout = qt.QVBoxLayout(regressionBox)
+        self.regressionCheck = qt.QCheckBox("Calculate the age regression")
+        self.regressionCheck.toolTip = (
+            "With the mean / SD maps, a linear regression of every voxel (and region, and 3D-SSP vertex) on age: "
+            "intercept, slope, one residual SD map and R\u00b2 (subjects with an age only, at least 3). A patient is "
+            "then compared with the value expected at their age; t = (x - expected) / (residual SD x sqrt(1 + 1/n + "
+            "(age - mean age)\u00b2 / Sxx)), the prediction interval. The regional slopes, R\u00b2 and p are written "
+            "to stats/age_regression_regions.csv.")
+        regressionLayout.addWidget(self.regressionCheck)
+        regressionBox.visible = self.mode != normaldb.DYNAMIC
+        self.regressionCheck.enabled = not predefined       # computed from the subjects' maps
+        effectLayout.addWidget(regressionBox)
+        modelForm = qt.QFormLayout()
+        self.ageModelCombo = qt.QComboBox()
+        self.ageModelCombo.toolTip = ("What the Review compares a patient with by default (it can be changed there): "
+                                      "only the age effects turned on above are offered; None when neither is.")
+        modelForm.addRow("Default age effect modelling:", self.ageModelCombo)
+        effectLayout.addLayout(modelForm)
+        outer.addWidget(effectBox)
 
         textBox = qt.QGroupBox("Notes")
         textForm = qt.QFormLayout(textBox)
@@ -971,6 +1047,8 @@ class HeaderForm:
         self.addGroupButton.connect("clicked()", lambda: self._addRow())
         self.removeGroupButton.connect("clicked()", self._removeRow)
         self.ageCheck.connect("toggled(bool)", lambda on: self._updateAge())
+        self.regressionCheck.connect("toggled(bool)", lambda on: self._fillAgeModels())
+        self._fillAgeModels()
         self.referenceCombo.connect("currentIndexChanged(int)", lambda i: self._updateReference())
         self.spaceCombo.connect("currentIndexChanged(int)", lambda i: self._fillSegmentations())
         self.segmentationCombo.connect("currentIndexChanged(int)", lambda i: self._fillGroupings())
@@ -1191,6 +1269,28 @@ class HeaderForm:
         if on and self.ageTable.rowCount == self._firstGroupRow():
             for name, low, high in (("20-39", 20, 39), ("40-59", 40, 59), ("60+", 60, "")):
                 self._addRow(name, low, high)
+        self._fillAgeModels()
+
+    def _fillAgeModels(self, chosen=None):
+        """The default age model combo: None and the age effects turned on (the one chosen kept when offered)."""
+        if not hasattr(self, "ageModelCombo"):
+            return
+        before = self.ageModelCombo.count
+        if chosen is None:
+            chosen = self.ageModelCombo.currentData
+            if before <= 1:         # None was the only choice: the effect just turned on becomes the default
+                chosen = None
+        offered = normaldb.ageModels({"ageStratified": bool(self.ageCheck.checked),
+                                      "ageRegression": bool(self.regressionCheck.checked), "mode": self.mode})
+        self.ageModelCombo.blockSignals(True)
+        self.ageModelCombo.clear()
+        for key, title in normaldb.AGE_MODELS:
+            if key in offered:
+                self.ageModelCombo.addItem(title, key)
+        index = self.ageModelCombo.findData(chosen) if chosen else self.ageModelCombo.count - 1
+        self.ageModelCombo.setCurrentIndex(max(0, index))
+        self.ageModelCombo.blockSignals(False)
+        self.ageModelCombo.enabled = self.ageModelCombo.count > 1
 
     def _updateReference(self):
         custom = self.referenceKey() == normaldb.REF_CUSTOM
@@ -1365,10 +1465,21 @@ class HeaderForm:
         self.growSpin.value = float(header.get("regionGrowMm") or 0)
         pick(self.growIntoCombo, normaldb.growInto(header))
         norm = dict(normaldb.emptyNormalization(), **(header.get("normalization") or {}))
-        for combo, key in ((self.normMethodCombo, "method"), (self.normEngineCombo, "engine"),
-                           (self.normLinearCombo, "linear")):
+        for combo, key in ((self.normMethodCombo, "method"), (self.normEngineCombo, "engine")):
             pick(combo, norm.get(key) or "")
-        for combo, key in ((self.normDeformableCombo, "deformable"), (self.normMaskCombo, "brainMask")):
+        from NeuroWorkflowLib.steplist import stepsOfNormalization
+        self.normStepEditor.setValue(stepsOfNormalization(norm))
+        for combo, key in ((self.normSpacingCombo, "spacingMm"), (self.normQualityCombo, "quality"),
+                           (self.normGridCombo, "gridMm"), (self.normSynPresetCombo, "synPreset"),
+                           (self.normSynSpacingCombo, "synSpacingMm")):
+            value = norm.get(key)
+            index = combo.findData(value) if value not in (None, "") else 0
+            if index < 0:                                   # a value not offered here: shown as it is
+                combo.addItem(f"{value:g} mm" if isinstance(value, (int, float)) else str(value), value)
+                index = combo.count - 1
+            combo.setCurrentIndex(index)
+        self._updateNormDetails()
+        for combo, key in ((self.normMaskCombo, "brainMask"),):
             pick(combo, "" if norm.get(key) is None else ("yes" if norm[key] else "no"))
         self._updateNormTemplate(keep=norm.get("template") or "")
         self.ageTable.setRowCount(self._firstGroupRow())
@@ -1376,7 +1487,9 @@ class HeaderForm:
             self._addRow(group.get("name", ""), "" if group.get("min") is None else f"{group['min']:g}",
                          "" if group.get("max") is None else f"{group['max']:g}")
         self.ageCheck.checked = bool(header.get("ageStratified"))
+        self.regressionCheck.checked = bool(header.get("ageRegression"))
         self._updateAge()
+        self._fillAgeModels(normaldb.ageModel(header))
         self.scannerEdit.text = header.get("scanner", "")
         self.descriptionEdit.setPlainText(header.get("description", ""))
         if self.mode == normaldb.DYNAMIC:
@@ -1388,7 +1501,8 @@ class HeaderForm:
                    "smoothingFwhmMm": [self.smoothingSpin],
                    "regionAtlas": [self.segmentationCombo, self.groupingCombo], "regionGrowMm": [self.growSpin],
                    "growInto": [self.growIntoCombo],
-                   "ageStratified": [self.ageCheck, self.ageTable, self.addGroupButton, self.removeGroupButton]}
+                   "ageStratified": [self.ageCheck, self.ageTable, self.addGroupButton, self.removeGroupButton],
+                   "ageRegression": [self.regressionCheck]}
         for key in fixed:
             for widget in widgets.get(key, []):
                 widget.enabled = False
@@ -1456,11 +1570,28 @@ class HeaderForm:
             value = data(combo)
             return None if not value else value == "yes"
 
+        from NeuroWorkflowLib.steplist import normalizationOfSteps
+
+        def detail(combo, number=False):
+            value = combo.itemData(combo.currentIndex) if combo.enabled else None
+            if value in (None, ""):
+                return None if number else ""
+            return float(value) if number else value
         method = data(self.normMethodCombo)
-        return {"method": method, "template": "" if method == normaldb.NORM_PET_TEMPLATE else
-                data(self.normTemplateCombo),
-                "engine": data(self.normEngineCombo), "linear": data(self.normLinearCombo),
-                "deformable": yesNo(self.normDeformableCombo), "brainMask": yesNo(self.normMaskCombo)}
+        engine = data(self.normEngineCombo)
+        return dict({"method": method, "template": "" if method == normaldb.NORM_PET_TEMPLATE else
+                     data(self.normTemplateCombo), "engine": engine, "brainMask": yesNo(self.normMaskCombo),
+                     "spacingMm": detail(self.normSpacingCombo, True), "quality": detail(self.normQualityCombo),
+                     "gridMm": detail(self.normGridCombo, True), "synPreset": detail(self.normSynPresetCombo),
+                     "synSpacingMm": detail(self.normSynSpacingCombo, True)},
+                    **normalizationOfSteps(self.normStepEditor.value(), engine))
+
+    def _updateNormDetails(self):
+        """The B-spline grid only with a B-spline step, the SyN settings only with SyN (else not specified)."""
+        steps = self.normStepEditor.value() or []
+        self.normGridCombo.enabled = "BSpline" in steps
+        self.normSynPresetCombo.enabled = "SyN" in steps
+        self.normSynSpacingCombo.enabled = "SyN" in steps
 
     def _voxelSize(self):
         info = neuro.spaceInfo(self.spaceId())
@@ -1488,6 +1619,8 @@ class HeaderForm:
             normalization=self.normalization(),
             ageStratified=stratified,
             ageGroups=self.ageGroups() if stratified else [],
+            ageRegression=bool(self.regressionCheck.checked) and self.mode != normaldb.DYNAMIC,
+            ageModel=self.ageModelCombo.currentData or normaldb.AGE_MODEL_NONE,
             scanner=self.scannerEdit.text.strip(),
             description=self.descriptionEdit.toPlainText().strip(),
         )
@@ -1594,6 +1727,9 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
     def _buildStaticTab(self):
         page = qt.QWidget()
         layout = qt.QVBoxLayout(page)
+        # filters of the table (Burak 2026-12-13): radiopharmaceutical, registration, reference region, n, name
+        self.tableFilter = dbfilter.DatabaseFilterBar(self._applyTableFilter)
+        layout.addWidget(self.tableFilter.widget)
         self.table = qt.QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels([title for _, title in COLUMNS])
         self.table.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
@@ -1638,11 +1774,10 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
                                              "their maps.")
         self.buildTemplateButton = _button("3. Build template (iterative)...")
         self.buildTemplateButton.toolTip = (
-            "A study specific template from the subjects' stored native images: pass 0 to the normalization target "
-            "(e.g. the synthetic PET), then passes to the group's own mean, each subject resampled once from its "
-            "native image, the group's drift taken out, until the subjects move less than the stop value. The last "
-            "template becomes the database's normalization template (PET to PET) and the subjects' maps are "
-            "replaced.")
+            "A study specific template, three ways: the subjects' maps as they are coregistered to their own mean "
+            "pass after pass (linear corrections, the group's drift taken out; default), the mean of the maps as they "
+            "are (nothing registered), or from the native images (pass 0 to the normalization target, then to the "
+            "group's mean; linear only). The last mean becomes the database's normalization template (PET to PET).")
         self.statsButton = _button("4. Compute mean / SD")
         self.statsButton.toolTip = ("The mean / SD maps of the selected user defined database from its subjects' "
                                     "maps, smoothed with its FWHM (master and age groups).")
@@ -1747,8 +1882,9 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
             self.rootInfo.text = text
         self.table.setRowCount(len(self.databases))
         selectRow = -1
+        self._summaries = [normaldb.summary(folder, header) for folder, header in self.databases]
         for row, (folder, header) in enumerate(self.databases):
-            summary = normaldb.summary(folder, header)
+            summary = self._summaries[row]
             for column, (key, _) in enumerate(columns):
                 item = qt.QTableWidgetItem(str(summary[key]))
                 if key == "statistics" and summary[key] == "Out of date":
@@ -1758,9 +1894,23 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
             if select and os.path.normcase(folder) == os.path.normcase(select):
                 selectRow = row
         self.table.resizeColumnsToContents()
+        self.tableFilter.setSummaries(self._summaries)
+        self._applyTableFilter()
         if selectRow >= 0:
             self.table.selectRow(selectRow)
         self._updateSelection()
+
+    def _applyTableFilter(self):
+        summaries = getattr(self, "_summaries", [])
+        shown = self.tableFilter.apply(self.table, summaries)
+        rows = {index.row() for index in self.table.selectedIndexes()}
+        if rows and any(self.table.isRowHidden(row) for row in rows):
+            self.table.clearSelection()     # a hidden database is not acted on
+        if self.tableFilter.active() and summaries:
+            base = self.rootInfo.text.split(" (filter:")[0]
+            self.rootInfo.text = base + f" (filter: {shown} shown)"
+        elif " (filter:" in self.rootInfo.text:
+            self.rootInfo.text = self.rootInfo.text.split(" (filter:")[0]
 
     def selected(self):
         rows = {index.row() for index in self.table.selectedIndexes()}
@@ -2255,7 +2405,9 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
                 notes.append("The mean / SD maps become out of date.")
             if changes["normalization"] and count and not predefined:
                 notes.append(f"The {count} subject(s) already in were normalized with the earlier settings (they "
-                             "stay; remove and add them again to normalize them anew).")
+                             "stay as they are): '2. Normalize again' normalizes them anew from their stored native "
+                             "images with the new settings (a subject without a native image: remove and add it "
+                             "again).")
             if changes["name"]:
                 notes.append(f"The folder is renamed to '{normaldb.safeName(header['name'])}'.")
             if notes and not slicer.util.confirmOkCancelDisplay("\n\n".join(notes), windowTitle="Edit database",
@@ -2392,6 +2544,8 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
     def _runBatch(self, folder, items, atlas, qc, replace, title, align=True, withoutAnatomy=None):
         """Run StaticNeuroPETLogic.batchAdd on batch items and report it."""
         from StaticNeuroPET import StaticNeuroPETLogic, BATCH_PET_FALLBACK
+        if not _antsReady(folder):
+            return
         progressDialog, progress = self._progressDialog(title, len(items))
         try:
             rows, logPath, stopped = StaticNeuroPETLogic().batchAdd(folder, items, atlas, qc, progress, replace,
@@ -2612,12 +2766,37 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
                    if plan.get("method") == normaldb.NORM_PET_TEMPLATE else "")
                 + ".\n\nTheir maps are replaced (one resampling from the native image)."
                 + (f"\n\n{count - have} subject(s) have no native image and stay as they are." if have < count else ""))
-        if not slicer.util.confirmOkCancelDisplay(text, windowTitle="Normalize again"):
+        # a run that stopped half way (or Slicer closed): only the subjects not normalized this way yet
+        outdated = normaldb.outdatedSubjects(folder, plan)
+        only = None
+        if 0 < len(outdated) < have:
+            box = qt.QMessageBox(slicer.util.mainWindow())
+            box.setWindowTitle("Normalize again")
+            box.setIcon(qt.QMessageBox.Question)
+            box.setText(text)
+            box.setInformativeText(
+                f"{have - len(outdated)} subject(s) are already normalized with these settings (e.g. by a run that "
+                f"stopped half way); {len(outdated)} are not: " + ", ".join(outdated[:6])
+                + (", ..." if len(outdated) > 6 else "") + ".")
+            onlyButton = box.addButton(f"Only the {len(outdated)} not up to date", qt.QMessageBox.AcceptRole)
+            allButton = box.addButton(f"All {have}", qt.QMessageBox.AcceptRole)
+            box.addButton(qt.QMessageBox.Cancel)
+            box.setDefaultButton(onlyButton)
+            box.exec_()
+            clicked = box.clickedButton()
+            box.deleteLater()
+            if clicked == onlyButton:
+                only = set(outdated)
+            elif clicked != allButton:
+                return
+        elif not slicer.util.confirmOkCancelDisplay(text, windowTitle="Normalize again"):
             return
         atlas = self._atlasOrAsk(folder)
         if not atlas:
             return
         items = StaticNeuroPETLogic.batchItems(folder)
+        if only is not None:
+            items = [i for i in items if i[1] in only]
         withoutAnatomy = self._withoutAnatomyChoice(header, items)
         if withoutAnatomy is None:
             return
@@ -2633,37 +2812,53 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
             self.onBuildSummedTemplate(folder, header)
             return
         have, count = normaldb.nativeCount(folder)
-        if have < count:
-            _error(slicer.util.mainWindow(), f"{count - have} of the {count} subjects have no native image in the "
-                                             "database: add them again or remove them first.")
-            return
         if count < 2:
             _error(slicer.util.mainWindow(), "The template needs at least two subjects.")
             return
         dialog, layout, buttons = _scrollDialog(f"Build the template of '{header.get('name')}'",
                                                 slicer.util.mainWindow())
-        dialog.resize(680, 460)
+        dialog.resize(700, 520)
         target = normaldb.normalizationTarget(header)
-        info = qt.QLabel(
-            f"Builds a study specific template from the {count} subjects' native images. Pass 0 registers every "
-            f"subject to the MNI target ({neuro.templateTitle(target)}) with the database's engine, linear type and "
-            "brain mask, and averages their maps (smoothed with the database's FWHM). Each next pass registers every "
-            "subject to the previous mean, starting from its last matrix. After each pass the group's average drift "
-            "since pass 0 is taken out (the template cannot grow or move), the matrices are saved "
-            "(subjects/<id>/transform.json), every subject is resampled once from its native image and replaced, "
-            "and the template is saved (templates/pass_<k>.nii.gz). It stops when the subjects move less than the "
-            "stop value on average, or after the maximum passes; the last template becomes the database's "
-            "normalization template (PET to PET). Linear registration only. Log: qc/" + tb.ITERATIONS_LOG
-            + ". Then compute the mean / SD maps.")
+        texts = {
+            tb.BUILD_COREGISTER: (
+                f"Starts from the {count} subjects' maps as they are now (e.g. after '2. Normalize again' with SyN): "
+                "pass 0 is their mean (smoothed with the database's FWHM). Each next pass registers every subject's "
+                "map, as it was at the start, to the previous mean with the database's linear steps (no B-spline / "
+                "SyN), starting from its last correction; the group's average correction is taken out (the template "
+                "cannot grow or move), every map is resampled once from its start copy and replaced, and the mean is "
+                "saved (templates/pass_<k>.nii.gz). The corrections are kept in subjects/<id>/transform.json "
+                "(meanCoregistration). It stops when the subjects move less than the stop value on average, or after "
+                "the maximum passes; the last mean becomes the database's normalization template (PET to PET)."),
+            tb.BUILD_MEAN: (
+                f"The mean of the {count} subjects' maps as they are now (smoothed with the database's FWHM; with the "
+                "mean CT / MR of each contrast) becomes the database's normalization template (PET to PET). Nothing "
+                "is registered and the subjects' maps are not changed."),
+            tb.BUILD_NATIVE: (
+                f"From the subjects' native images ({have} of {count} have one; all are needed). Pass 0 registers "
+                f"every subject to the MNI target ({neuro.templateTitle(target)}) with the database's engine, linear "
+                "steps and brain mask, and averages their maps. Each next pass registers every subject to the previous "
+                "mean, starting from its last matrix; the group's average drift since pass 0 is taken out, every "
+                "subject is resampled once from its native image and replaced. Linear registration only: a B-spline "
+                "or SyN of the subjects' maps is replaced by the linear result."),
+        }
+        info = qt.QLabel()
         info.wordWrap = True
         info.textFormat = qt.Qt.PlainText
+        modeGroup = qt.QButtonGroup(dialog)
+        modeButtons = {}
+        for index, (mode, title) in enumerate(tb.BUILD_MODES):
+            button = qt.QRadioButton(title)
+            modeGroup.addButton(button, index)
+            modeButtons[mode] = button
+            layout.addWidget(button)
+        modeButtons[tb.DEFAULT_BUILD_MODE].checked = True
         layout.addWidget(info)
         form = qt.QFormLayout()
         layout.addLayout(form)
         passesSpin = qt.QSpinBox()
         passesSpin.setRange(2, 10)
         passesSpin.value = tb.MAX_PASSES
-        passesSpin.toolTip = "Pass 0 (to the MNI target) and the passes to the group's own mean, at most."
+        passesSpin.toolTip = "Pass 0 and the passes to the group's own mean, at most."
         form.addRow("Maximum passes:", passesSpin)
         stopSpin = qt.QDoubleSpinBox()
         stopSpin.setRange(0.05, 5.0)
@@ -2678,11 +2873,27 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
         qcCheck.checked = True
         form.addRow(qcCheck)
         layout.addStretch(1)
-        buttons.addButton("Build", qt.QDialogButtonBox.AcceptRole)
+        buildButton = buttons.addButton("Build", qt.QDialogButtonBox.AcceptRole)
         buttons.addButton(qt.QDialogButtonBox.Cancel)
         buttons.connect("accepted()", dialog.accept)
         buttons.connect("rejected()", dialog.reject)
+
+        def picked():
+            return next((m for m, b in modeButtons.items() if b.checked), tb.DEFAULT_BUILD_MODE)
+
+        def update(*args):
+            mode = picked()
+            info.text = (texts[mode] + " Log: qc/" + tb.ITERATIONS_LOG + ". Then compute the mean / SD maps."
+                         + ("" if mode != tb.BUILD_NATIVE or have == count else
+                            f"\n\n{count - have} subject(s) have no native image: add them again or remove them "
+                            "first."))
+            for widget in (passesSpin, stopSpin, qcCheck):
+                widget.enabled = mode != tb.BUILD_MEAN
+            buildButton.enabled = mode != tb.BUILD_NATIVE or have == count
+        modeGroup.connect("buttonClicked(int)", update)
+        update()
         accepted = dialog.exec_()
+        mode = picked()
         passes, stopMm, qc = int(passesSpin.value), float(stopSpin.value), bool(qcCheck.checked)
         dialog.deleteLater()
         if not accepted:
@@ -2692,7 +2903,12 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
             return
         progressDialog, progress = self._progressDialog("Build template", count)
         try:
-            rows, logPath, stopped = StaticNeuroPETLogic().buildTemplate(folder, atlas, passes, stopMm, qc, progress)
+            logic = StaticNeuroPETLogic()
+            if mode == tb.BUILD_NATIVE:
+                rows, logPath, stopped = logic.buildTemplate(folder, atlas, passes, stopMm, qc, progress)
+            else:
+                rows, logPath, stopped = logic.buildTemplateFromMaps(folder, atlas, mode == tb.BUILD_COREGISTER,
+                                                                     passes, stopMm, qc, progress)
         except Exception as error:
             logging.exception("Build template failed")
             _error(slicer.util.mainWindow(), f"The template could not be built:\n{error}")
@@ -2710,7 +2926,7 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
         text = ("\n".join(lines) + ("\n\nStopped." if stopped else "")
                 + (f"\n\nTemplate: pass {used.get('iteration')} ("
                    + ("converged" if used.get("converged") else "not converged: the maximum passes") + ")."
-                   if used.get("built") == "iterative" and rows else "")
+                   if used.get("built") in ("iterative", "coregistered") and rows else "")
                 + f"\n\nLog: {logPath}\n\nCheck the QC pictures, then compute the mean / SD maps.")
         slicer.util.infoDisplay(text, windowTitle="Build template")
 
@@ -2839,6 +3055,8 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
     def _runDynamicBatch(self, folder, items, atlas, qc, replace, title, smoothing=None):
         """Run DynamicNeuroPETLogic.batchAddDynamic on batch items and report it."""
         from DynamicNeuroPET import DynamicNeuroPETLogic
+        if not _antsReady(folder):
+            return
         progressDialog, progress = self._progressDialog(title, len(items))
         try:
             rows, logPath, stopped = DynamicNeuroPETLogic().batchAddDynamic(folder, items, atlas, qc, progress,

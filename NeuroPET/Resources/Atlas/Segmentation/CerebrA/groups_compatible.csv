@@ -15,5 +15,6 @@ Temporal Mesial;Hippocampus, Amygdala, Parahippocampal, Entorhinal;;
 Insula;Insula;;not a CortexID region
 Basal Ganglia;Caudate, Putamen, Pallidum, Accumbens Area;;not a CortexID region
 Thalamus;Thalamus;;not a CortexID region
-Cerebellum Whole;Cerebellum Gray Matter, Cerebellum White Matter, Vermal lobules I-V, Vermal lobules VI-VII, Vermal lobules VIII-X;merged;both hemispheres and the vermis, one region
+Cerebellum;Cerebellum Gray Matter, Cerebellum White Matter, Vermal lobules I-V, Vermal lobules VI-VII, Vermal lobules VIII-X;;each cerebellar hemisphere with its half of the vermis, R / L (2026-12-13)
+Cerebellum Whole;Cerebellum;reference;reference region only: both hemispheres and the vermis (its R / L regions stay regions)
 Pons;Pons;merged;CerebrA with pons only

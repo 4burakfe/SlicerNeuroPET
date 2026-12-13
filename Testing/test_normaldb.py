@@ -810,3 +810,213 @@ def test_dynamic_edit_locks_kinetics_with_subjects():
     with pytest.raises(ValueError):
         normaldb.editedHeader(old, dict(old, kinetics=dict(old["kinetics"], model="Patlak")))
     assert dict(normaldb.normMethods(normaldb.DYNAMIC))[normaldb.NORM_PET].startswith("Summed")
+
+
+def test_linear_chain_keys():
+    """The iterative engine's linear chains (Burak 2026-12-10): plain names kept, others joined by '+'."""
+    assert normaldb.linearChainKey(["Rigid"]) == "Rigid"
+    assert normaldb.linearChainKey(["Rigid", "Affine"]) == "Affine"
+    assert normaldb.linearChainKey(["Rigid", "Scale", "Affine"]) == "Rigid+Scale+Affine"
+    assert normaldb.linearChainSteps("Affine") == ["Rigid", "Affine"]
+    assert normaldb.linearChainSteps("") == ["Rigid"]
+    assert normaldb.linearChainSteps("ScaleSkewVersor3D") == ["Rigid", "ScaleSkew"]
+    assert normaldb.linearChainSteps("Rigid+Scale+ScaleSkew") == ["Rigid", "Scale", "ScaleSkew"]
+    for bad in ("Scale", "Rigid+Affine+Scale", "Rigid+Foo"):
+        with pytest.raises(ValueError):
+            normaldb.linearChainSteps(bad)
+    keys = dict(normaldb.NORM_LINEAR)
+    assert keys["Rigid+Scale+ScaleSkew+Affine"] == "Rigid, then Rigid + scale, then Rigid + scale + skew, then Affine"
+    assert len(keys) == 4 + 6       # the plain choices + the other chains of scale / scale + skew / affine
+    for key in keys:
+        if key not in ("",):
+            normaldb.linearChainSteps(key)
+
+
+def test_syn_in_normalization_settings():
+    text = normaldb.normalizationText({"engine": "iterative", "linear": "Affine", "deformable": False, "syn": True})
+    assert "then SyN (ANTs)" in text
+    assert normaldb.normalizationDifferences({"syn": True}, {"syn": False}) == ["SyN stage off (database: on)"]
+    assert normaldb.normalizationDifferences({"syn": False}, {}) == []
+    assert normaldb.normalizationDifferences({}, {"syn": True}) == []
+    assert normaldb.emptyNormalization()["syn"] is None and "syn" in normaldb.NORM_KEYS
+
+
+def test_normalization_details():
+    """Resolution, quality, B-spline grid and SyN settings kept with a database (Burak 2026-12-10)."""
+    norm = {"engine": "iterative", "linear": "Affine", "deformable": True, "syn": True, "spacingMm": 2.0,
+            "quality": "Thorough", "gridMm": 30.0, "synPreset": "Gentle", "synSpacingMm": 2.0}
+    text = normaldb.normalizationText(norm)
+    assert "SyN (ANTs, Gentle, 2 mm)" in text and "final resolution 2 mm" in text and "B-spline grid 30 mm" in text
+    assert normaldb.normalizationDifferences(norm, dict(norm, spacingMm=1.0)) == [
+        "final resolution 1 mm (database: 2 mm)"]
+    assert normaldb.normalizationDifferences(norm, dict(norm, quality=None)) == []        # older image: not known
+    assert normaldb.normalizationDifferences(dict(norm, deformable=False), dict(norm, deformable=False,
+                                                                                 gridMm=10.0)) == []
+
+
+def test_file_set_aside_waits_for_a_held_file_and_puts_it_back(tmp_path, monkeypatch):
+    path = str(tmp_path / "sub_SUV.nii.gz")
+    with open(path, "w") as f:
+        f.write("old")
+    os.makedirs(str(tmp_path / "TempWritesub_SUV"))
+    normaldb.removeTempWrites(str(tmp_path))
+    assert not os.path.exists(str(tmp_path / "TempWritesub_SUV"))
+    real, calls = os.replace, {"n": 0}
+
+    def heldTwice(a, b):            # another program holds the file for two tries
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(32, "in use")
+        return real(a, b)
+    monkeypatch.setattr(normaldb, "LOCK_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(normaldb.os, "replace", heldTwice)
+    aside = normaldb.setAside(path)
+    monkeypatch.setattr(normaldb.os, "replace", real)
+    assert aside == path + normaldb.ASIDE_SUFFIX and not os.path.exists(path) and calls["n"] == 3
+    with open(path, "w") as f:      # a failed write left a part
+        f.write("part")
+    normaldb.putBack(aside, path)
+    assert open(path).read() == "old" and not os.path.exists(aside)
+    assert normaldb.setAside(str(tmp_path / "none.nii.gz")) is None
+    aside = normaldb.setAside(path)
+    normaldb.dropAside(aside)
+    assert not os.path.exists(aside)
+
+
+def test_file_held_too_long_is_an_error(tmp_path, monkeypatch):
+    path = str(tmp_path / "sub_SUV.nii.gz")
+    with open(path, "w") as f:
+        f.write("old")
+
+    def held(a, b):
+        raise PermissionError(32, "in use")
+    monkeypatch.setattr(normaldb.os, "replace", held)
+    with pytest.raises(RuntimeError, match="held by another program"):
+        normaldb.setAside(path, seconds=0.05)
+
+
+def test_outdated_subjects_of_a_half_done_run(tmp_path):
+    folder = normaldb.createDatabase(str(tmp_path), header(name="syn"))
+    plan = {"method": normaldb.NORM_PET, "template": "pseudoPET", "engine": "iterative", "linear": "Affine",
+            "deformable": False, "syn": True, "quality": "Standard"}
+    done, old = normaldb.normalizationText(plan), normaldb.normalizationText(dict(plan, syn=False))
+    rows = []
+    for subjectId, text in (("S1", done), ("S2", old), ("S3", old)):
+        native = normaldb.nativeFileName(subjectId)
+        os.makedirs(os.path.dirname(os.path.join(folder, native)), exist_ok=True)
+        open(os.path.join(folder, native), "wb").close()
+        rows.append({"id": subjectId, "nativeFile": native if subjectId != "S3" else "", "normalization": text})
+    normaldb.writeSubjects(folder, rows)
+    assert normaldb.outdatedSubjects(folder, plan) == ["S2"]      # S3 has no native image: not normalized again
+
+
+def test_database_table_columns_and_filters():
+    """The database picker's table (Burak 2026-12-13): radiopharmaceutical, registration (last step), filters."""
+    assert normaldb.registrationTitle(None) == "Not specified"
+    assert normaldb.registrationTitle({"linear": "Rigid"}) == "Rigid"
+    assert normaldb.registrationTitle({"linear": "Affine"}) == "Affine"
+    assert normaldb.registrationTitle({"linear": "Rigid+Scale+ScaleSkew"}) == "Rigid + scale + skew"
+    assert normaldb.registrationTitle({"linear": "ScaleSkewVersor3D"}) == "Rigid + scale + skew"
+    assert normaldb.registrationTitle({"linear": "Affine", "deformable": True}) == "B-spline"
+    assert normaldb.registrationTitle({"linear": "Affine", "syn": True, "synPreset": "Gentle"}) == "SyN (Gentle)"
+    assert normaldb.registrationTitle({"linear": "Affine", "syn": True}) == "SyN"
+    assert normaldb.radiopharmaceuticalTitle({"tracer": "FDG", "nuclide": "F-18"}) == "FDG"
+    assert normaldb.radiopharmaceuticalTitle({"tracer": "", "nuclide": "Tc-99m", "modality": "SPECT"}) == "SPECT Tc-99m"
+    rows = [{"name": "FDG SyN pons", "radiopharmaceutical": "FDG", "registration": "SyN (Gentle)", "subjects": 116,
+             "reference": "Pons"},
+            {"name": "FDG affine", "radiopharmaceutical": "FDG", "registration": "Affine", "subjects": 20,
+             "reference": "Cerebellum Whole"}]
+    assert normaldb.filterChoices(rows, "registration") == ["Affine", "SyN (Gentle)"]
+    assert [r["name"] for r in rows if normaldb.matchesFilters(r, {"registration": "Affine"})] == ["FDG affine"]
+    assert [r["name"] for r in rows if normaldb.matchesFilters(r, {}, minSubjects=50)] == ["FDG SyN pons"]
+    assert [r["name"] for r in rows if normaldb.matchesFilters(r, {"reference": ""}, text="syn")] == ["FDG SyN pons"]
+    assert all(normaldb.matchesFilters(r, {"radiopharmaceutical": normaldb.FILTER_ALL}) for r in rows)
+
+
+# ---------------------------------------------------------------------------
+# Age regression (2026-12-13)
+# ---------------------------------------------------------------------------
+def _regressionData(seed=3, n=25, voxels=7):
+    rng = np.random.default_rng(seed)
+    ages = rng.uniform(25, 80, n)
+    maps = 1.5 - 0.004 * ages[:, None] + rng.normal(0, 0.05, (n, voxels))
+    return ages, maps
+
+
+def test_running_regression_matches_least_squares():
+    ages, maps = _regressionData()
+    accumulator = normaldb.RunningRegression({f"s{i}": a for i, a in enumerate(ages)})
+    for i, m in enumerate(maps):
+        accumulator.add(m, f"s{i}")
+    accumulator.add(maps[0] * 0 + 99, "no age")        # a subject without an age is left out
+    assert accumulator.n == len(ages)
+    for v in range(maps.shape[1]):
+        slope, intercept = np.polyfit(ages, maps[:, v], 1)
+        fitted = intercept + slope * ages
+        sres = np.sqrt(((maps[:, v] - fitted) ** 2).sum() / (len(ages) - 2))
+        r2 = 1 - ((maps[:, v] - fitted) ** 2).sum() / ((maps[:, v] - maps[:, v].mean()) ** 2).sum()
+        assert accumulator.slope()[v] == pytest.approx(slope, rel=1e-4)
+        assert accumulator.mean()[v] == pytest.approx(intercept + slope * ages.mean(), rel=1e-5)
+        assert accumulator.sd()[v] == pytest.approx(sres, rel=1e-4)
+        assert accumulator.r2()[v] == pytest.approx(r2, abs=1e-5)
+        entry = normaldb.regressionValues(maps[:, v], ages)
+        assert entry[0] == pytest.approx(intercept + slope * ages.mean()) and entry[3] == pytest.approx(slope)
+        assert entry[1] == pytest.approx(sres) and entry[4] == pytest.approx(r2) and entry[2] == len(ages)
+        assert 0 <= entry[5] <= 1
+    model = accumulator.model()
+    assert model["n"] == len(ages) and model["meanAge"] == pytest.approx(ages.mean(), abs=1e-3)
+    assert model["ageMin"] == pytest.approx(ages.min(), abs=0.06)
+    with pytest.raises(ValueError):
+        normaldb.RunningRegression({"a": 50}).mean()
+    assert normaldb.regressionValues([1, 2, 3], [50, 50, 50]) is None     # one age
+    assert normaldb.regressionValues([1, 2], [40, 50]) is None            # too few
+
+
+def test_age_adjustment_is_prediction_interval_t():
+    ages, maps = _regressionData()
+    entry = normaldb.regressionValues(maps[:, 0], ages)
+    model = {"n": entry[2], "meanAge": entry[6], "sxx": entry[7]}
+    age, value = 78.0, 1.0
+    shift, factor = normaldb.ageAdjustment(model, age)
+    expected = entry[0] + entry[3] * shift
+    n = entry[2]
+    t = (value - expected) / (entry[1] * factor * np.sqrt(1 + 1 / n))     # what the review computes
+    sxx = ((ages - ages.mean()) ** 2).sum()
+    wanted = (value - (entry[0] + entry[3] * (age - ages.mean()))) / (
+        entry[1] * np.sqrt(1 + 1 / n + (age - ages.mean()) ** 2 / sxx))
+    assert t == pytest.approx(wanted)
+    assert normaldb.ageAdjustment(model, None) == (0.0, 1.0)
+
+
+def test_age_models_in_header(tmp_path):
+    h = header()
+    assert normaldb.ageModels(h) == ["none"] and normaldb.ageModel(h) == "none"
+    h = header(ageStratified=True, ageGroups=GROUPS, ageRegression=True, ageModel="regression")
+    assert normaldb.validateHeader(h) == []
+    assert normaldb.ageModels(h) == ["none", "groups", "regression"] and normaldb.ageModel(h) == "regression"
+    assert normaldb.ageModelText(h).startswith("Regression (default); groups")
+    assert normaldb.validateHeader(dict(h, ageModel="bogus"))
+    # an old header: no ageModel key -> its age groups
+    old = {k: v for k, v in header(ageStratified=True, ageGroups=GROUPS).items() if k not in ("ageModel",)}
+    assert normaldb.ageModel(old) == "groups"
+    folder = normaldb.createDatabase(str(tmp_path), header(ageStratified=True, ageGroups=GROUPS))
+    with open(normaldb.headerPath(folder), encoding="utf-8") as f:
+        raw = json.load(f)
+    raw.pop("ageModel")
+    with open(normaldb.headerPath(folder), "w", encoding="utf-8") as f:
+        json.dump(raw, f)
+    assert normaldb.readHeader(folder)["ageModel"] == "groups"
+    # the default model off when its method is turned off; the regression marks the statistics stale
+    edited, changes = normaldb.editedHeader(h, dict(h, ageRegression=False))
+    assert edited["ageModel"] == "none" and changes["statistics"]
+    assert "ageRegression" in normaldb.STATISTICS_KEYS and "ageModel" not in normaldb.STATISTICS_KEYS
+
+
+def test_statistics_groups_with_regression():
+    subjects = [{"id": "a", "age": "30"}, {"id": "b", "age": "70"}, {"id": "c", "age": ""}, {"id": "d", "age": 50}]
+    groups = normaldb.statisticsGroups(header(ageRegression=True), subjects)
+    assert groups[normaldb.AGE_REGRESSION]["ids"] == ["a", "b", "d"]
+    assert groups[normaldb.AGE_REGRESSION]["ages"] == {"a": 30.0, "b": 70.0, "d": 50.0}
+    assert isinstance(normaldb.groupAccumulator(groups[normaldb.AGE_REGRESSION]), normaldb.RunningRegression)
+    assert normaldb.groupMinimum(groups[normaldb.AGE_REGRESSION]) == 3
+    assert normaldb.AGE_REGRESSION not in normaldb.statisticsGroups(header(), subjects)

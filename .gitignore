@@ -4,3 +4,5 @@ __pycache__/
 *.dcm
 build/
 .pytest_cache/
+# local working notes, not published
+docs/DEVELOPMENT_AND_METHODS.md

@@ -90,3 +90,26 @@ def test_scaled_mean_of_summed_images():
         raise AssertionError("no image: an error")
     except ValueError:
         pass
+
+
+def test_build_modes_and_mean_coregistration_record(tmp_path):
+    assert tb.DEFAULT_BUILD_MODE == tb.BUILD_COREGISTER
+    assert [m for m, _ in tb.BUILD_MODES] == [tb.BUILD_COREGISTER, tb.BUILD_MEAN, tb.BUILD_NATIVE]
+    assert tb.startFile("sub-01") == "templates/start/sub-01_SUV.nii.gz"
+    assert tb.startFile("sub-01", "CT") == "templates/start/sub-01_CT.nii.gz"
+    folder = str(tmp_path)
+    tb.writeCurrent(folder, "sub-01", _affine(1.1), "pseudoPET", deformable=True)
+    tb.writeMeanCoregistration(folder, "sub-01", 2, _affine(1.0, (1.0, 0, 0)))
+    document = tb.readTransforms(folder, "sub-01")
+    assert document["current"]["target"] == "pseudoPET"       # the normalization stays as it was
+    assert document["meanCoregistration"]["pass"] == 2
+    assert np.allclose(np.reshape(document["meanCoregistration"]["matrix"], (4, 4)), _affine(1.0, (1.0, 0, 0)))
+
+
+def test_write_current_keeps_the_volume_change(tmp_path):
+    folder = str(tmp_path)
+    change = {"affine": {"det": 1.05, "scales": [1.1, 1.0, 0.95]}, "syn": None, "total": None}
+    tb.writeCurrent(folder, "sub-01", _affine(1.1), "pseudoPET", volumeChange=change)
+    assert tb.readTransforms(folder, "sub-01")["current"]["volumeChange"] == change
+    tb.writeCurrent(folder, "sub-02", _affine(1.1), "pseudoPET")
+    assert "volumeChange" not in tb.readTransforms(folder, "sub-02")["current"]

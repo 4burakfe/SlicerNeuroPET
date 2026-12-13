@@ -14,6 +14,7 @@
                 projections (.npz), surface colours (numpy + scipy)
     staticneuro Static Neuro PET/SPECT helpers: what a static brain image is (PET / SPECT, units, nuclide, tracer
                 from the loaders' tags) and which normal databases fit it (no Slicer)
+    synreg          re-exports PET4D's DICOMGatedDynamicPETLib.synreg (the SyN step, ANTsPy), needs PET4D
     templatebuild   iterative study-specific template of a normal database (passes, drift correction, stop rule)
                 (numpy only)
 

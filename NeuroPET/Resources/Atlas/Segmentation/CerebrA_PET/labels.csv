@@ -6,7 +6,6 @@ Mindboggle ID;Label Name;RH Label;LH Labels;Notes;Dice Kappa
 2007;Fusiform;24;75;grown 3 mm into the white matter / unlabelled brain;0.77
 2008;Inferior Parietal;10;61;grown 3 mm into the white matter / unlabelled brain;0.75
 2009;Inferior temporal;3;54;grown 3 mm into the white matter / unlabelled brain;0.72
-2010;Isthmus Cingulate;33;84;grown 2 mm into the white matter / unlabelled brain;0.79
 2011;Lateral Occipital;34;85;grown 3 mm into the white matter / unlabelled brain;0.76
 2012;Lateral Orbitofrontal;7;58;grown 3 mm into the white matter / unlabelled brain;0.8
 2013;Lingual;12;63;grown 3 mm into the white matter / unlabelled brain;0.75
@@ -19,7 +18,7 @@ Mindboggle ID;Label Name;RH Label;LH Labels;Notes;Dice Kappa
 2020;Pars Triangularis;22;73;grown 3 mm into the white matter / unlabelled brain;0.76
 2021;Pericalcarine;6;57;grown 3 mm into the white matter / unlabelled brain;0.6
 2022;Postcentral;13;64;grown 3 mm into the white matter / unlabelled brain;0.82
-2023;Posterior Cingulate;47;98;grown 2 mm into the white matter / unlabelled brain;0.8
+2023;Posterior Cingulate;47;98;"posterior half of the CerebrA Posterior Cingulate + upper half of its Isthmus Cingulate (each grown 2 mm), a CortexID-like PCC, the rest of both unlabelled (2026-12-10)";
 2024;Precentral;35;86;grown 3 mm into the white matter / unlabelled brain;0.84
 2025;Precuneus;31;82;grown 3 mm into the white matter / unlabelled brain;0.8
 2026;Rostral Anterior Cingulate;8;59;grown 2 mm into the white matter / unlabelled brain;0.72

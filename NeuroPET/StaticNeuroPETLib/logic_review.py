@@ -80,13 +80,15 @@ class ReviewLogicMixin:
         return removed
 
     def reviewData(self, volume, segmentation, folder=None, header=None, groupKey=normaldb.MASTER, atlas=None,
-                   referenceSegmentId=None, locked=True, progress=None, meanMask=True):
+                   referenceSegmentId=None, locked=True, progress=None, meanMask=True, age=None):
         """The patient (a normalized volume and its regions) compared with a normal database:
         {"grid": the grid node (the group's mean map; without a database the volume), "z": voxel z map (negative
         below the mean; t = z / tFactor(n)) or None, "n", "names", "suv" {region: SUV mean}, "values" {region:
         value of the database's map type}, "reference" {region: [mean, SD, n]}, "source", "ratio" (map type SUVR /
         Ratio), "referenceMean", "fwhm", "notes", "meanMask"}. meanMask: the voxels scored only where the database
-        mean is above MASK_FRACTION (5 %) of its maximum (else the brain mask alone). None when stopped."""
+        mean is above MASK_FRACTION (5 %) of its maximum (else the brain mask alone). age: the patient's age in years,
+        for the age regression group (its maps, regional values and 3D-SSP then expected at that age, the SD widened
+        to the prediction interval). None when stopped."""
         notes = []
         result = {"z": None, "n": None, "reference": {}, "source": "", "ratio": False, "referenceMean": None,
                   "fwhm": 0.0, "notes": notes, "meanMask": bool(meanMask)}
@@ -112,8 +114,9 @@ class ReviewLogicMixin:
                     ratio = None
             result.setdefault("values", result["suv"])
             union = nr.unionMask(masks, values.shape)
-            result.update(smoothed=ratio if result["ratio"] else values, union=union,
-                          hull=self.brainHull(union, atlas, grid), hemispheres=ssp.hemisphereMasks(masks, values.shape, _ijkToRas(grid)))
+            hull = self.brainHull(union, atlas, grid)
+            result.update(smoothed=ratio if result["ratio"] else values, union=union, hull=hull,
+                          hemispheres=ssp.hemisphereMasks(masks, values.shape, _ijkToRas(grid), hull=hull))
             return result
         grid = self.loadAtlasVolume(os.path.join(folder, group["mean"]), name=f"{header['name']} mean ({groupKey})")
         sdNode = self.loadAtlasVolume(os.path.join(folder, group["sd"]), name=f"{header['name']} SD ({groupKey})")
@@ -121,6 +124,18 @@ class ReviewLogicMixin:
         sd = np.array(slicer.util.arrayFromVolume(sdNode), dtype=np.float32)
         if sd.shape != mean.shape:
             raise ValueError("The mean and SD maps of the database are not on the same grid.")
+        model = group.get("model") if group.get("slope") else None
+        if model:       # the age regression: expected at the patient's age, the SD of the prediction interval
+            slopeNode = self.loadAtlasVolume(os.path.join(folder, group["slope"]),
+                                             name=f"{header['name']} age slope")
+            slope = np.array(slicer.util.arrayFromVolume(slopeNode), dtype=np.float32)
+            if slope.shape != mean.shape:
+                raise ValueError("The age slope map of the database is not on the grid of its mean map.")
+            mean, sd = nr.adjustMaps(mean, sd, slope, model, age)
+            note = nr.regressionNote(header, age)
+            if note:
+                notes.append(note)
+        result.update(ageModel=model, age=age)
         suv = self.resampledArray(volume, grid)
         values = suv
         ratio = normaldb.isRatioMap(header)       # a dynamic database's maps: relative to the reference already
@@ -162,8 +177,9 @@ class ReviewLogicMixin:
         mask = nr.scoreMask(mean, brain, nr.MASK_FRACTION if meanMask else None)
         smoothed = normaldb.smoothMap(values, fwhm, spacing)
         union = nr.unionMask(masks, mean.shape)
-        result.update(smoothed=smoothed, union=union, hull=self.brainHull(union, atlas, grid),
-                      hemispheres=ssp.hemisphereMasks(masks, mean.shape, _ijkToRas(grid)))
+        hull = self.brainHull(union, atlas, grid)
+        result.update(smoothed=smoothed, union=union, hull=hull,
+                      hemispheres=ssp.hemisphereMasks(masks, mean.shape, _ijkToRas(grid), hull=hull))
         result["z"] = nr.scoreMap(smoothed, mean, sd, mask, nr.SCORE_Z)
         result["brightness"] = nr.petBrightness(values)     # the patient's map (not smoothed) as brightness
         result["gm"] = None         # the MNI grey matter probability on the grid: the score slices' default mask
@@ -178,6 +194,8 @@ class ReviewLogicMixin:
         if reference is None:
             return None
         found, source = reference
+        if found is not None and model:
+            found = nr.adjustRegions(found, age)
         if found is None:
             found = nr.approximateRegions(mean, sd, masks)
             notes.append("Regional normal values approximated from the mean / SD maps (the mean voxel SD is larger "
@@ -306,13 +324,14 @@ class ReviewLogicMixin:
         mapKey = normaldb.subjectMapKey(header)
         key = ssp.signature(surface["points"], surface["normals"], ssp.DEPTH_MM, ssp.STEP_MM,
                             extra=(fwhm, mapKey, header.get("version", 1), sorted(s.get("id", "") for s in subjects),
-                                   "clip-brain"))
+                                   "clip-brain") + (("age-regression",) if header.get("ageRegression") else ()))
         cache = ssp.cachePath(folder, key)
         cached = ssp.read(cache)
         if cached is not None:
             return cached[1]
-        groups = {k: g for k, g in normaldb.statisticsGroups(header, subjects).items() if len(g["ids"]) >= 2}
-        accumulators = {k: normaldb.RunningStatistics() for k in groups}
+        groups = {k: g for k, g in normaldb.statisticsGroups(header, subjects).items()
+                  if len(g["ids"]) >= normaldb.groupMinimum(g)}
+        accumulators = {k: normaldb.groupAccumulator(g) for k, g in groups.items()}
         for index, subject in enumerate(subjects):
             if progress is not None and not progress(index, len(subjects), f"surface projection of {subject['id']} "
                                                                            f"({index + 1} / {len(subjects)})"):
@@ -333,9 +352,12 @@ class ReviewLogicMixin:
                 slicer.mrmlScene.RemoveNode(node)
             for groupKey, group in groups.items():
                 if subject["id"] in group["ids"]:
-                    accumulators[groupKey].add(projected)
+                    accumulators[groupKey].add(projected, subject["id"])
         out = {k: {"mean": a.mean(), "sd": a.sd(), "n": a.n, "name": groups[k]["name"]}
-               for k, a in accumulators.items() if a.n >= 2}
+               for k, a in accumulators.items() if a.n >= normaldb.groupMinimum(groups[k])}
+        if normaldb.AGE_REGRESSION in out:
+            accumulator = accumulators[normaldb.AGE_REGRESSION]
+            out[normaldb.AGE_REGRESSION].update(slope=accumulator.slope(), model=accumulator.model())
         try:
             ssp.write(cache, surface, out, {"depthMm": ssp.DEPTH_MM, "stepMm": ssp.STEP_MM, "clipToBrain": True,
                                             "fwhmMm": fwhm,
@@ -371,7 +393,9 @@ class ReviewLogicMixin:
                 surface, groups, meta = read
                 if not medial and ssp.hasPart(surface, ssp.PART_LEFT):      # bilateral regions: no medial views
                     surface, index = ssp.brainPart(surface)
-                    groups = {k: dict(g, mean=np.asarray(g["mean"])[index], sd=np.asarray(g["sd"])[index])
+                    groups = {k: dict(g, mean=np.asarray(g["mean"])[index], sd=np.asarray(g["sd"])[index],
+                                      **({"slope": np.asarray(g["slope"])[index]} if g.get("slope") is not None
+                                         else {}))
                               for k, g in groups.items()}
                 out["source"] = "the database's surface projections"
                 if abs(float(meta.get("fwhmMm") or 0) - result["fwhm"]) > 1e-6:
@@ -400,7 +424,14 @@ class ReviewLogicMixin:
                              "bilateral): its subjects projected on the hemispheres of these R / L regions now "
                              "(cached).")
         group = (groups or {}).get(groupKey)
-        if group is not None:
+        if group is not None and group.get("slope") is not None:     # the age regression at the patient's age
+            mean, sd = nr.adjustMaps(group["mean"], group["sd"], group["slope"], group.get("model") or {},
+                                     result.get("age"))
+            out.update(mean=mean, sd=sd, n=group.get("n") or result.get("n"))
+        elif group is not None and groupKey == normaldb.AGE_REGRESSION:
+            notes.append("The 3D-SSP projections have no age regression: the 3D-SSP shows the voxel score map "
+                         "projected.")
+        elif group is not None:
             out.update(mean=group["mean"], sd=group["sd"], n=group.get("n") or result.get("n"))
         elif noMedial:
             notes.append("The database's 3D-SSP projections have no medial surfaces (its regions are bilateral) and "

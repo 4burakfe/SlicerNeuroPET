@@ -375,3 +375,40 @@ def test_isReferenceRegion_atlas_region():
     assert nr.isReferenceRegion("Cerebellum Whole", normaldb.REF_ATLAS, "Cerebellum Whole")
     assert nr.isReferenceRegion("Pons L", normaldb.REF_ATLAS, "Pons")
     assert not nr.isReferenceRegion("Brainstem (except pons) R", normaldb.REF_ATLAS, "Pons")
+
+
+def test_age_regression_review():
+    rng = np.random.default_rng(5)
+    ages = rng.uniform(25, 80, 30)
+    values = {f"s{i}": {"ACC": 1.6 - 0.005 * a + rng.normal(0, 0.04), "Pons": 1.0} for i, a in enumerate(ages)}
+    groups = {normaldb.MASTER: {"name": "Master", "ids": list(values)},
+              normaldb.AGE_REGRESSION: {"name": "Age regression", "ids": list(values),
+                                        "ages": {f"s{i}": a for i, a in enumerate(ages)}}}
+    stats = nr.regionStatistics(values, groups)
+    entry = stats[normaldb.AGE_REGRESSION]["regions"]["ACC"]
+    assert len(entry) == 8 and entry[3] < 0 and entry[4] > 0.5
+    young, old = nr.adjustRegions(stats[normaldb.AGE_REGRESSION]["regions"], 30), \
+        nr.adjustRegions(stats[normaldb.AGE_REGRESSION]["regions"], 78)
+    assert old["ACC"][0] < young["ACC"][0] and len(old["ACC"]) == 3
+    assert old["ACC"][1] > young["ACC"][1] * 0.99         # the wider prediction interval away from the mean age
+    assert nr.adjustRegions({"x": [1.0, 0.1, 5]}, 50) == {"x": [1.0, 0.1, 5]}
+    table = nr.regressionTable(stats)
+    assert table.startswith("region;n;") and "ACC;30;" in table
+    assert nr.regressionTable({normaldb.MASTER: stats[normaldb.MASTER]}) == ""
+    # maps
+    model = {"n": 30, "meanAge": float(ages.mean()), "sxx": float(((ages - ages.mean()) ** 2).sum())}
+    mean, sd = nr.adjustMaps(np.ones(3), np.full(3, 0.1), np.full(3, -0.005), model, ages.mean() + 10)
+    assert mean == pytest.approx(np.full(3, 0.95)) and np.all(sd > 0.1)
+
+
+def test_patient_group_regression():
+    groups = {"master": {"name": "Master", "mean": "a", "sd": "b", "n": 10},
+              normaldb.AGE_REGRESSION: {"name": "Age regression", "mean": "c", "sd": "d", "slope": "e", "n": 9,
+                                        "model": {"n": 9, "meanAge": 50, "sxx": 900, "ageMin": 30, "ageMax": 70}}}
+    header = {"ageRegression": True, "ageModel": "regression", "statistics": {"groups": groups}}
+    assert nr.patientGroup(header, 60)[0] == normaldb.AGE_REGRESSION
+    assert nr.patientGroup(header, None)[0] == normaldb.MASTER
+    assert nr.patientGroup(dict(header, ageModel="none"), 60)[0] == normaldb.MASTER
+    assert "extrapolated" in nr.regressionNote(header, 85) and nr.regressionNote(header, 60) == ""
+    assert "mean age" in nr.regressionNote(header, None)
+    assert nr.groupTitle(normaldb.AGE_REGRESSION) == "Age regression"

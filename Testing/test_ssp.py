@@ -50,7 +50,7 @@ def test_project_stops_at_mask():
     mask[:, :, 12:20] = True
     points = np.array([[20.0, 5.0, 5.0]])                        # just outside the brain: the ray enters it at 1 mm
     outward = np.array([[1.0, 0.0, 0.0]])
-    assert ssp.DEPTH_MM == pytest.approx(20.0)
+    assert ssp.DEPTH_MM == pytest.approx(15.0)
     assert ssp.project(array, np.eye(4), points, outward) == pytest.approx([50.0])            # unchanged without mask
     assert ssp.project(signed, np.eye(4), points, outward, mode="extreme") == pytest.approx([-40.0])
     assert ssp.project(array, np.eye(4), points, outward, mask=mask) == pytest.approx([4.0])
@@ -167,6 +167,42 @@ def test_hemisphere_masks():
     assert left[0, 0].tolist() == [True, True, True, False, False, False]
     assert right[0, 0].tolist() == [False, False, False, True, True, True]
     assert ssp.hemisphereMasks({"Cerebellum Whole (reference)": bilateral}, shape, ijkToRas) is None
+    # the brain hull's voxels in no region with a side (a merged Cerebellum Whole, unlabelled cingulate) split at
+    # the midline into both hemispheres: no holes on the medial views
+    hull = np.zeros(shape, bool)
+    hull[0, 0, :] = True
+    cerebellum = np.zeros(shape, bool)
+    cerebellum[0, 0, 2:4] = True                # merged: no side
+    left, right = ssp.hemisphereMasks({"Precuneus L": lone, "Precuneus R": other, "Cerebellum Whole": cerebellum},
+                                      shape, ijkToRas, hull=hull)
+    assert left[0, 0].tolist() == [True, True, True, False, False, False]
+    assert right[0, 0].tolist() == [False, False, False, True, True, True]
+    assert not (left & right).any()
+    # the regions' own sides win over the midline
+    region3 = np.zeros(shape, bool)
+    region3[0, 0, 3] = True
+    left, right = ssp.hemisphereMasks({"Precuneus L": region3, "Precuneus R": other}, shape, ijkToRas, hull=hull)
+    assert left[0, 0, 3] and not right[0, 0, 3]
+    assert ssp.hemisphereMasks({"Cerebellum Whole": bilateral}, shape, ijkToRas, hull=hull) is None
+
+
+def test_fill_grown_out_of_hull():
+    # 1 mm grid, x = i - 5.5 (i 0..10): the left hemisphere's region at i 0..1, an unlabelled gap at i 2..3 (in the
+    # hull, in no region), the fissure i 4..6 empty, the right region at i 7..10
+    shape = (1, 1, 11)
+    ijkToRas = np.array([[1.0, 0, 0, -5.5], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])
+    left = np.zeros(shape, bool)
+    left[0, 0, 0:2] = True
+    right = np.zeros(shape, bool)
+    right[0, 0, 7:11] = True
+    hull = left | right
+    hull[0, 0, 2:4] = True
+    lh, rh = ssp.hemisphereMasks({"Cingulate L": left, "Cingulate R": right}, shape, ijkToRas, hull=hull)
+    assert lh[0, 0].tolist() == [True] * 6 + [False] * 5           # the gap + 2 mm into the fissure (x < 0 only)
+    assert rh[0, 0].tolist() == [False] * 7 + [True] * 4
+    grown = ssp.growOutside(hull & ~left & ~right, hull, ijkToRas, 2.0)
+    assert grown[0, 0].tolist() == [False] * 4 + [True, True] + [False] * 5
+    assert not ssp.growOutside(np.zeros(shape, bool), hull, ijkToRas, 2.0).any()
 
 
 def test_side_labels():
@@ -295,3 +331,15 @@ def test_read_damaged_file(tmp_path):
     broken = tmp_path / "broken.npz"
     broken.write_bytes(bytes(damaged))
     assert ssp.read(str(broken)) is None
+
+
+def test_write_read_regression(tmp_path):
+    surface = {"points": np.zeros((3, 3)), "normals": np.ones((3, 3)), "triangles": np.array([[0, 1, 2]])}
+    groups = {"master": {"mean": np.ones(3), "sd": np.ones(3), "n": 4, "name": "Master"},
+              "age_regression": {"mean": np.ones(3), "sd": np.ones(3), "n": 4, "name": "Age regression",
+                                 "slope": np.full(3, -0.01), "model": {"n": 4, "meanAge": 50, "sxx": 100}}}
+    path = str(tmp_path / "s.npz")
+    ssp.write(path, surface, groups, {"x": 1})
+    _, read, _ = ssp.read(path)
+    assert "slope" not in read["master"]
+    assert np.allclose(read["age_regression"]["slope"], -0.01) and read["age_regression"]["model"]["sxx"] == 100

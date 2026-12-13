@@ -14,15 +14,19 @@ Brain PET and SPECT workflows for 3D Slicer: **Dynamic Neuro Receptor PET**, **S
 - Step-by-step workflows with a toolbar of steps (done / ready / waiting), Back / Next and a **Panel** button that
   hides the module panel for more room.
 - Spatial normalization to the **MNI ICBM 152 nonlinear symmetric 2009c** template (from the PET, from the patient's
-  CT / MR, or to a PET template), with manual correction and Harden / Revert.
+  CT / MR, or to a PET template) with a list of steps (rigid, scale, skew, affine, B-spline and **ANTs SyN** with
+  Gentle / Standard / Strong strength), manual correction and Harden / Revert.
 - **CerebrA** regions (left / right, bilateral or broad regions, with the pons), region growing and reference regions.
 - **Normal databases** of PET and SPECT: user defined (subjects added one by one or as a BIDS batch, iterative
-  template building) or predefined (mean / SD maps only), with age groups and regional / 3D-SSP statistics.
+  template building) or predefined (mean / SD maps only), with age groups and / or a **voxel-wise age regression**,
+  and regional / 3D-SSP statistics.
 - **Review** of a static study against a normal database: voxel z / Crawford-Howell t maps, regional scores and
   **3D-SSP** (Minoshima) surface projections, in single or dual monitor layouts, including slices with **3D-SSP cut at
   the slice**.
 - Dynamic receptor PET: motion correction, CT / MR registration, normalization, regions and kinetic modeling (SRTM2, SRTM, Logan, SUVR)
-  through the PET4D modules.
+  through the PET4D modules, and a **Review/Compare** step that compares the parametric maps with a dynamic normal
+  database.
+- **PDF and DICOM reports** (image pages in the patient's study) and DICOM screenshots from the review.
 
 ## Screenshots
 
@@ -89,8 +93,8 @@ without, the result is kept, or stay).
 4. **Normalization** to the **MNI ICBM 152 nonlinear symmetric 2009c** template (the method, template and
    registration settings under **Normalization settings**, folded at start; a PET template, the synthetic PET or a
    database's mean PET, is shown in inverted grey here and in the Regions step). By default the **iterative
-   multi-resolution** engine runs **one affine stage** down to a **2 mm** final level with the **Thorough** sampling;
-   the deformable pass is **off by default** in both workflows (*Then deformable*). When turned on it is one B-spline
+   multi-resolution** engine runs the steps **Rigid, Affine, SyN (ANTs, Gentle strength)** down to a **2 mm** final
+   level with the **Standard** sampling (Burak 2026-12-10); the B-spline step is **off by default** in both workflows. When turned on it is one B-spline
    pass (control points at the picked grid, 30 mm by default, 10 mm the finest; on images of 8, 4 and 2 mm with the
    control points 4x, 2x and 1x the grid; at most 100 iterations per level; with *Prevent folding* each control point
    moves at most *Max control point shift* x the grid, 0.25 by default, and a pass that still folds is scaled down
@@ -100,7 +104,21 @@ without, the result is kept, or stay).
    bar, the iterations of the current level and its metric drawn live (mutual information, lower is better). An
    affine is one transform for the whole brain: in an atrophic brain with large ventricles the caudate may slide into
    the ventricles, which the deformable pass can help; a patient with a marked focal loss may be pulled a little
-   toward the template by it. **BRAINSFit** can be
+   toward the template by it. The iterative engine's **Steps** are a list (default **Rigid, Affine, SyN**): *Add step*
+   adds the next one below the last and each row's list picks another, always in the order **Rigid** (always first),
+   **Rigid + scale** (ITK ScaleVersor3D), **Rigid + scale + skew** (ScaleSkewVersor3D), **Affine**, **B-spline**,
+   **SyN (ANTs)**; *Remove last step* takes the last one away. **SyN** is ANTs' diffeomorphic (fold-free) symmetric
+   normalization, run by ANTsPy (pip package `antspyx`, asked to be installed on first use) on the template's 2 mm
+   grid after the earlier steps (Mattes mutual information inside the template's brain mask grown 6 mm); *SyN
+   strength* Gentle / Standard (ANTs' usual SyN[0.2, 3, 0]) / Strong. It takes a few minutes on the CPU and cannot be
+   stopped; the result note gives its mean and largest shift and Jacobian range. *Gentle* (SyN[0.1, 4, 1], the finest
+   level skipped) makes small, smooth corrections and keeps focal defects; it is the default and what the FDG databases of choice use. A picked normal database's own settings
+   (steps, SyN strength, resolution, quality) replace the defaults, also for the database picked automatically when
+   the module opens, and again when another CT/MR is loaded. The volume change of the normalization (1/Jacobian over the template brain: percentiles, share
+   changed more than x1.25, folding; the affine's determinant) is stored on the hardened image and with every database
+   subject. ANTsPy is installed as `antspyx==0.6.3` without changing the packages Slicer already has. A database keeps the chain in its
+   *Linear stage* (e.g. `Rigid+Scale+Affine`) and SyN in *SyN stage*, used by batch adds and Normalize again.
+   **BRAINSFit** can be
    picked instead: **rigid + scale + skew** (BRAINSFit `ScaleSkewVersor3D`; *Affine* can be picked) **then B-spline**.
    BRAINSFit registers copies of the template and of the CT/MR (or PET) **smoothed and resampled to 2 mm**
    (*Register at*, as FSL's 2 mm MNI template; 0 for the images as they are); the transform applies to the original
@@ -144,7 +162,9 @@ without, the result is kept, or stay).
    **CerebrA** (CerebrA with the pons added as *Pons R* / *Pons L*, the rest of the brainstem as *Brainstem (except
    pons)*, no optic chiasm) and **CerebrA PET** (CerebrA edited for PET: caudate edited, left mirrored, the regions
    already grown into the white matter: cortex 3 mm; cingulate, insula, basal ganglia, thalamus, amygdala,
-   hippocampus 2 mm; brainstem, pons, cerebellum, diencephalon not grown; use it with 0 mm growth). **CerebrA PET is
+   hippocampus 2 mm; brainstem, pons, cerebellum, diencephalon not grown; its *Posterior Cingulate* is the posterior
+   half of CerebrA's posterior cingulate + the upper half of its isthmus, a CortexID-like PCC, and it has no *Isthmus
+   Cingulate* (the rest of both is unlabelled); use it with 0 mm growth). **CerebrA PET is
    the default** (the original CerebrA draws the sulci deep and wide); new databases use it too.
    **Broad regions:** prefrontal, orbitofrontal, sensorimotor, anterior / posterior cingulate, precuneus, lateral
    parietal, lateral / mesial temporal, insula, lateral / medial occipital, caudate, putamen, ventral striatum,
@@ -153,10 +173,12 @@ without, the result is kept, or stay).
    **Broad (Compatible):** broad regions like those of GE CortexID, for comparison studies: *Prefrontal Lateral*,
    *Prefrontal Medial*, *Sensorimotor*, *Anterior / Posterior Cingulate*, *Precuneus*, *Parietal Superior /
    Inferior*, *Occipital Lateral*, *Primary Visual*, *Temporal Lateral / Mesial* (each *R / L*), *Cerebellum Whole*
-   and *Pons* (one region each). Table: `groups_compatible.csv` (`Group;Structures;Sides;Notes`, *Sides* = `merged`
+   *Cerebellum R / L* (each cerebellar hemisphere with its half of the vermis), *Cerebellum Whole* (a reference region
+   only) and *Pons* (one region). Table: `groups_compatible.csv` (`Group;Structures;Sides;Notes`, *Sides* = `merged`
    for one region over both sides). CerebrA (Desikan-Killiany based) cannot split
    every CortexID region: *Superior Frontal* (dorsolateral and dorsomedial) is counted as medial prefrontal,
-   *Primary Visual* is pericalcarine + cuneus + lingual, *Posterior Cingulate* is the CerebrA label alone (*Isthmus Cingulate* a region of its own), the fusiform is
+   *Primary Visual* is pericalcarine + cuneus + lingual, *Posterior Cingulate* is the CerebrA label alone with CerebrA (*Isthmus Cingulate* a region of its own) and
+   the CortexID-like PCC of CerebrA PET with CerebrA PET (no *Isthmus Cingulate* there), the fusiform is
    lateral temporal; insula, basal ganglia (caudate, putamen, pallidum, accumbens) and thalamus are added as R / L regions (not CortexID regions). A database made with this
    atlas needs *Compute mean/SD*.
    **Grow regions** (mm, off by default): the regions grow into the unlabelled voxels around them, each voxel to
@@ -169,6 +191,14 @@ without, the result is kept, or stay).
    one loaded before, so loading again does not pile up segmentations; *Create new segmentation* makes a new one.
 6. **Modeling** (Dynamic PET Modeling), ready with the normalized series, the regions, **SRTM2** (SRTM with the reference's k2' fixed, by default the median k2' of the regions' SRTM fits: stable where SRTM drifts to BPnd = 100), the reference region
    and the putamen as the target.
+7. **Review/Compare**: the patient's parametric maps (BPnd, R1, k2, ... of the model) made with the Modeling step's
+   settings (or taken from the Modeling step when it made them with the same settings, asked first), one map picked
+   to compare. Regional values are the regions' TAC fits (default) or the mean of the voxel map. With a dynamic
+   database the map is compared as it is (no re-referencing) with the database's mean / SD of the same map:
+   Crawford-Howell t voxel by voxel, per region and on the 3D-SSP, in the Static Neuro review's layouts and table. The
+   database's kinetic settings are compared with the Modeling step's (warnings only). **Add this patient to a dynamic
+   normal database** stores every map of the model, the summed image and the regions' TAC fits (only with the
+   database's kinetic settings and reference region). PDF / DICOM reports as in the Static review.
 
 **Dynamic normal database.** The Normalization step has a **Normal database** box like the Static workflow's: the
 dynamic databases of the database folder (the Database Manager's), the ones matching the series' nuclide and tracer
@@ -279,16 +309,24 @@ a folder in it, named after the database:
   settings (atlas, growth, reference mask; the optic chiasm left out), each subject's regional mean (unsmoothed
   maps) and their mean, SD and n per group (master and age groups); and the **3D-SSP projections**
   (`stats/ssp.npz`): the brain surface (union of those regions) and, per group, the vertex mean / SD of every
-  subject's smoothed map projected on it (Minoshima: the maximum along the inward normal, 0-20 mm, the ray stopped where it leaves the regions). Both are
+  subject's smoothed map projected on it (Minoshima: the maximum along the inward normal, 0-15 mm, the ray stopped where it leaves the regions). Both are
   exported with the database, so a predefined database carries them too.
-- **Build template (iterative)...** (step 3; a study specific template from the stored native images): pass 0
-  registers every subject to the database's **normalization target** (the PET to MR template method's template,
-  e.g. the synthetic PET), the mean of those is template 0; each next pass registers the natives to the previous
-  template starting from the last matrix, removes the group's mean drift (so the template stays anchored to the
-  MNI space) and resamples each subject once from its native image. It stops when the subjects move less than the
-  stop value (RMS of the brain box corners, 0.5 mm) or after the maximum number of passes (5). Templates are
-  `templates/pass_<k>.nii.gz`, the log `qc/template_iterations.csv`. The last template becomes `template.nii.gz`,
-  the database's normalization becomes PET to PET and the subjects' maps are replaced; then compute the mean / SD.
+- **Build template (iterative)...** (step 3), one of three ways:
+  - **Coregister subjects to the mean (iterative)** (default): starts from the subjects' maps as they are (e.g.
+    after *Normalize again* with SyN); pass 0 is their mean, each next pass registers every map (as it was at the
+    start) to the previous mean with the database's linear steps, removes the group's mean correction and resamples
+    each map once from its start copy. The corrections are kept in `transform.json` (`meanCoregistration`).
+  - **Build without re-register**: the mean of the subjects' maps as they are becomes the template; nothing is
+    registered or replaced.
+  - **Re-register from the native images**: pass 0 registers every subject to the database's **normalization
+    target** (e.g. the synthetic PET), each next pass registers the natives to the previous template starting from
+    the last matrix, removes the group's mean drift (so the template stays anchored to the MNI space) and resamples
+    each subject once from its native image. Linear only: a SyN or B-spline of the maps is replaced.
+
+  The iterative ways stop when the subjects move less than the stop value (RMS of the brain box corners, 0.5 mm) or
+  after the maximum number of passes (5). Templates are `templates/pass_<k>.nii.gz`, the log
+  `qc/template_iterations.csv`. The last template becomes `template.nii.gz` and the database's normalization becomes
+  PET to PET; then compute the mean / SD.
 - **Normalize again...** (step 2): every subject normalized again from its stored native image with the database's
   current settings (e.g. after a new template), replacing its maps.
 - **Edit settings...**: the settings of the selected database in the creation form. A new reference region (or
@@ -349,6 +387,16 @@ a folder in it, named after the database:
   again to the release (e.g. with a new description or citation) shows as an update and replaces the old folder;
   a user defined database of the same name is never replaced. Without internet access, download the .zip files from
   the release page and use *Add predefined database*.
+- **Age effect** (Create / Edit settings): *Also stratify patients by age groups* (mean / SD per age group) and / or
+  *Calculate the age regression*: at Compute mean / SD a linear regression on age of every voxel (the 8 mm smoothed
+  maps), region and 3D-SSP vertex of the subjects with an age: the intercept at the mean age, one residual SD map
+  (n - 2), slope and R^2 maps (the statistics group `age_regression` in `stats/`), and a table of the regional slopes per 10 years
+  (`stats/age_regression_regions.csv`). *Default age effect modelling* (None, Age groups, Age regression; only the
+  ones computed are offered) is what the review uses. Static databases only for now. A voxel-wise regression was chosen over
+  one slope for the whole brain or age groups after a leave-one-out test on 113 normals: the decline with age differs
+  between regions.
+- The database table has the columns *Registration* (the last normalization step, e.g. *SyN (Gentle)*) and *Age
+  effect*, and the same filters as the workflow's table.
 - **Delete database** removes the folder from disk after a warning.
 - Every database also stores how its regions are drawn: the **region atlas** (CerebrA left / right, bilateral, or
   the broad regions), **grow regions** (mm; into CSF / cortex edge, white matter too, or white matter only) and the reference erosion. The Neuro
@@ -381,8 +429,12 @@ step; a step opens at its top. Without a CT / MR, Next goes from the data straig
    default** (*Affine* can be picked as the linear stage; no deformable passes; final resolution and quality can be set), checked in the registration layout,
    corrected by hand, then hardened (saved separately or overwritten; Revert).
 3. **Normalization**: first the **normal database** the patient is compared with, from the database folder of the
-   Database Manager. Databases of the image's modality, nuclide and tracer are listed first and the best one is
-   picked; the others are marked with `!` and warn when picked. The database's normalization settings become the
+   Database Manager, picked in a table (name, radiopharmaceutical, registration = its last normalization step,
+   subjects, reference region, type) with filters (radiopharmaceutical, registration, reference, at least n
+   subjects, name), or with **Choose...** in a larger dialog (also segmentation, age effect, mean / SD state;
+   double-click picks). The last database picked is offered again when it fits the image. Databases of the image's
+   modality, nuclide and tracer are listed first and the best one is picked; the others are marked with `!` and warn
+   when picked. The database's normalization settings become the
    defaults of the page; other settings are allowed but warned about. Then the normalization to the MNI ICBM 152
    2009c space, three ways: the PET/SPECT to an MR template (T1, grey matter probability, or the **synthetic PET**:
    GM + 0.3 x WM smoothed 6 mm FWHM, made on first use next to the GM map), the **CT / MR** to the MR template with the
@@ -467,8 +519,12 @@ step; a step opens at its top. Without a CT / MR, Next goes from the data straig
    automatic, lighting, region outlines, restore the views) and **Colors** (the PET, score and 3D-SSP color maps,
    the fusion on / off) menus. "Scores colored" is one setting for the slices and the 3D-SSP. The region under the
    mouse is named with its SUVmean and score, one a line. Settings on the left:
-   - **Normals**: automatically the patient's age group (the master when the age is not known or its group has no
-     maps), or picked by hand. **Score**: z = (patient - normal mean) / SD or the Crawford-Howell t = z /
+   - **Normals**: by the database's **age effect** model: with the **age regression** the normals' mean and SD are
+     those expected at the patient's age (intercept + slope x (age - mean age) per voxel, region and 3D-SSP vertex; the
+     SD widened so that the t is the prediction interval t = (x - expected) / (s x sqrt(1 + 1/n + (age - mean
+     age)^2 / Sxx)); a note when the age is outside the database's age range); with **age groups** the patient's age
+     group (the master when the age is not known or its group has no maps); with none the master. The normals can
+     also be picked by hand. **Score**: z = (patient - normal mean) / SD or the Crawford-Howell t = z /
      sqrt(1 + 1/n) (default); negative means below the normals (hypometabolism / hypoperfusion).
    - Voxel scores: the patient on the database grid (SUVR to the database's reference mask for an SUVR database),
      smoothed with the database's FWHM like the normals, scored inside the MNI brain mask where the normal mean is
@@ -516,10 +572,12 @@ step; a step opens at its top. Without a CT / MR, Next goes from the data straig
    - **3D-SSP** (Minoshima et al. 1995): the surface of all the regions together, and for the medial views each
      hemisphere's: only with regions with sides ("... L" / "... R"), each hemisphere's surface made from its own
      regions (not cut at the midline; a bilateral reference split at the midline); with bilateral regions no medial views and
-     2 x 3 views. Stored with the brain's in `ssp.npz` (a database with bilateral regions has no medial surfaces:
+     2 x 3 views. Voxels of the brain in no region with sides (e.g. the unlabelled middle of CerebrA PET's cingulate)
+     are split at the midline and added to the hemispheres, so the medial surfaces have no holes. Stored with the
+     brain's in `ssp.npz` (a database with bilateral regions has no medial surfaces:
      with an R / L segmentation its subjects are projected on the hemispheres on the fly and cached; an older
      `ssp.npz` is not used: compute the mean / SD again); each vertex takes the maximum of
-     the patient's smoothed map along its inward normal (0-20 mm, 1 mm steps; the ray stops where it leaves the
+     the patient's smoothed map along its inward normal (0-15 mm, 1 mm steps; the ray stops where it leaves the
      brain, the regions, and takes nothing beyond). **Map**: the score (default) or the
      patient's projected values (SUVR for an SUVR database, else SUV; smoothed). **Score from**: *Minoshima*
      (default; against the same projection of every normal: the database's `stats/ssp.npz` when the regions are the
@@ -567,6 +625,9 @@ NeuroPET/
                                    toolbar, Data / Normalization / Regions pages; DynamicNeuroPET.py re-exports it)
     database.py                    the normal database in both workflows: database folder and list (logic), the
                                    Normalization page's database box, the Regions lock and the 3x2 regions views
+    compare.py, dynamicdb.py       Dynamic Review/Compare step; dynamic databases (add, batch from BIDS, template)
+    dynreport.py, dyntoolbar.py    Dynamic reports and review toolbar
+    steplist.py, scenestate.py     the normalization step list editor; saved scene restore
   StaticNeuroPET.py                Static Neuro PET/SPECT workflow (visible, Nuclear Medicine)
   StaticNeuroPETLib/                its parts, one file per step / topic (mixins of its logic and widget):
     constants.py, helpers.py         steps, settings keys, attributes, display defaults; screens, step icons
@@ -584,6 +645,11 @@ NeuroPET/
     ssp.py                         3D-SSP projections and scores (numpy + scipy)
     staticneuro.py                 image kind / units from the tags, fitting databases (no Slicer imports)
     templatebuild.py               iterative template building of a normal database (numpy)
+    peel.py                        the unfolded brain maps (curvilinear reformatting)
+    neuroreport.py                 PDF report and DICOM image pages of the review
+    dbfilter.py                    the database table filters (workflow and Database Manager)
+    dynamicneuro.py                kinetic settings of dynamic databases
+    synreg.py                      re-export of PET4D's SyN (ANTsPy) stage
   Resources/Atlas/                 MNI ICBM 152 2009c and CerebrA files (own licenses, see below)
 Testing/                           tests without Slicer and without PET4D: python -m pytest Testing
 ```

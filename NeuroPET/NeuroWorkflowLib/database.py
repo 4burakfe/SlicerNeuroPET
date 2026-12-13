@@ -20,14 +20,22 @@ import slicer
 from DICOMGatedDynamicPETLib import registration as reg
 from NeuroWorkflowLib.base import (NeuroWorkflowWidget, METHOD_ANATOMY, METHOD_PET, METHOD_PET_TEMPLATE, NEURO_PREFIX,
                                    NORM_PATIENT_PET_COLOR_ID, NORM_TEMPLATE_PET_COLOR_ID, PET_TEMPLATE_ATTRIBUTE,
-                                   PREFIX)
-from NeuroPETLib import credits, neuro, normaldb, staticneuro as sn
+                                   PREFIX, iterativeFromStepList)
+from NeuroPETLib import credits, dbfilter, neuro, normaldb, staticneuro as sn
 
 # application settings key: kept from the PET4D extension (the neuro modules came from it), so the folder stays picked
 SETTINGS_DB_ROOT = "DICOMGatedDynamicPET/NeuroDatabase/RootFolder"     # shared with the Neuro PET Database Manager
 DATABASE_PARAMETER = NEURO_PREFIX + "Database"
 NORMALIZATION_ATTRIBUTE = NEURO_PREFIX + "Normalization"    # JSON of the settings the image was normalized with
 WARNING_STYLE = "<span style='color:#c0392b'>{}</span>"
+# columns of the database table on the Normalization page (normaldb.summary keys; Burak 2026-12-13)
+DATABASE_TABLE_COLUMNS = (("name", "Name"), ("radiopharmaceutical", "Radiopharmaceutical"),
+                          ("registration", "Registration"), ("segmentation", "Segmentation"),
+                          ("reference", "Reference region"), ("subjects", "Subjects"), ("ageModel", "Age effect"),
+                          ("statistics", "Mean / SD"), ("kind", "Type"))
+DATABASE_COLUMN_MAX_WIDTH = 360     # px (in the picker window); longer texts are cut ('...'), the tooltip has them
+# the database picked last (per mode), picked again when it fits the next image (Burak 2026-12-13)
+SETTINGS_LAST_DATABASE = "DICOMGatedDynamicPET/NeuroDatabase/LastDatabase/"
 # the regions step layout: columns (view name prefix, view label, what lies under the PET), rows axial / coronal
 REGIONS_LAYOUT_ID = 7830
 REGIONS_VIEW_GROUP = 94
@@ -134,16 +142,24 @@ class NormalizationDatabaseMixin:
         self.dbRootPath.currentPath = self.logic.databaseRoot()
         self.dbRootPath.toolTip = "Root folder of the normal databases (the same as in the Neuro PET Database Manager)"
         form.addRow("Database folder:", self.dbRootPath)
-        dbRow = qt.QHBoxLayout()
+        # the databases as a table with filters (Burak 2026-12-13); dbCombo stays (hidden) as the list's model
         self.dbCombo = qt.QComboBox()
-        self.dbCombo.toolTip = ("The normal database the patient is compared with (and may be added to). Those of the "
-                                "image's modality, nuclide and tracer are listed first (and picked); the others are "
-                                "marked with '!'. Its normalization settings are put on this page as the default.")
+        self.dbCombo.visible = False
+        form.addRow(self.dbCombo)
+        # the database picked, and a large window to pick one from a table with filters (Burak 2026-12-13)
+        dbRow = qt.QHBoxLayout()
+        self.dbPickedLabel = qt.QLabel()
+        self.dbPickedLabel.wordWrap = True
+        self.dbPickedLabel.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Preferred)
+        self.dbChooseButton = qt.QPushButton("Choose...")
+        self.dbChooseButton.toolTip = "Pick the normal database from a table of all databases (with filters)"
         refreshButton = qt.QPushButton("Refresh")
         refreshButton.toolTip = "Read the database folder again"
-        dbRow.addWidget(self.dbCombo, 1)
+        dbRow.addWidget(self.dbPickedLabel, 1)
+        dbRow.addWidget(self.dbChooseButton)
         dbRow.addWidget(refreshButton)
         form.addRow("Database:", dbRow)
+        self._buildDatabaseDialog()
         self.dbInfo = qt.QLabel()
         self.dbInfo.wordWrap = True
         form.addRow(self.dbInfo)
@@ -153,8 +169,7 @@ class NormalizationDatabaseMixin:
         page.layout().insertWidget(0, box)
         self.dbRootPath.connect("currentPathChanged(QString)", self.onDatabaseRootChanged)
         refreshButton.connect("clicked()", lambda: self._fillDatabases(force=True))
-        self.dbCombo.connect("activated(int)", lambda i: self._setDatabase(self.dbCombo.currentData or "",
-                                                                           chosen=True))
+        self.dbChooseButton.connect("clicked()", self.chooseDatabase)
         for combo in [self.methodCombo, self.templateCombo, self.normEngineCombo] + list(self.normStepCombos):
             combo.connect("currentIndexChanged(int)", lambda i: self._updateDatabaseInfo())
         self.maskCheck.connect("toggled(bool)", lambda on: self._updateDatabaseInfo())
@@ -165,6 +180,90 @@ class NormalizationDatabaseMixin:
             except Exception:
                 pass
         return page
+
+    def _buildDatabaseDialog(self):
+        """The database picker window: the filters, the table of the databases, OK / Cancel."""
+        dialog = qt.QDialog(slicer.util.mainWindow())
+        dialog.setWindowTitle("Normal database")
+        dialog.resize(1250, 620)
+        layout = qt.QVBoxLayout(dialog)
+        self.dbFilter = dbfilter.DatabaseFilterBar(self._applyDatabaseFilter)
+        self.dbFilter.widget.setSizePolicy(qt.QSizePolicy.Preferred, qt.QSizePolicy.Preferred)
+        layout.addWidget(self.dbFilter.widget)
+        self.dbTable = qt.QTableWidget(0, len(DATABASE_TABLE_COLUMNS))
+        self.dbTable.setHorizontalHeaderLabels([title for _, title in DATABASE_TABLE_COLUMNS])
+        self.dbTable.toolTip = ("The normal database the patient is compared with (and may be added to). Those of the "
+                                "image's modality, nuclide and tracer are listed first; the others are marked with "
+                                "'!' (in red). Its normalization settings are put on the Normalization page as the "
+                                "default. Registration: the last step of the database's normalization. Segmentation: "
+                                "its region atlas. Double-click to pick.")
+        self.dbTable.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
+        self.dbTable.setSelectionMode(qt.QAbstractItemView.SingleSelection)
+        self.dbTable.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
+        self.dbTable.verticalHeader().visible = False
+        self.dbTable.horizontalHeader().setStretchLastSection(True)
+        self.dbTable.setTextElideMode(qt.Qt.ElideRight)
+        self.dbTable.setSortingEnabled(False)
+        layout.addWidget(self.dbTable, 1)
+        self.dbFilterInfo = qt.QLabel()
+        self.dbFilterInfo.visible = False
+        layout.addWidget(self.dbFilterInfo)
+        self.dbDialogInfo = qt.QLabel()
+        self.dbDialogInfo.wordWrap = True
+        layout.addWidget(self.dbDialogInfo)
+        buttons = qt.QDialogButtonBox(qt.QDialogButtonBox.Ok | qt.QDialogButtonBox.Cancel)
+        buttons.connect("accepted()", dialog.accept)
+        buttons.connect("rejected()", dialog.reject)
+        layout.addWidget(buttons)
+        self.dbTable.connect("itemDoubleClicked(QTableWidgetItem*)", lambda item: dialog.accept())
+        self.dbTable.connect("itemSelectionChanged()", self._updateDialogInfo)
+        self.dbDialog = dialog
+
+    def _tableFolder(self):
+        """The folder of the row selected in the picker table (None: no row)."""
+        rows = {index.row() for index in self.dbTable.selectedIndexes()}
+        if len(rows) != 1:
+            return None
+        item = self.dbTable.item(rows.pop(), 0)
+        return None if item is None else (item.data(qt.Qt.UserRole) or "")
+
+    def _updateDialogInfo(self):
+        folder = self._tableFolder()
+        header = self._header(folder) if folder else None
+        if header is None:
+            self.dbDialogInfo.text = "" if folder is None else "No database: the regional values only."
+            return
+        rank, problems = sn.databaseMatch(header, self._databaseImageInfo())
+        text = (f"<b>{header.get('name')}</b>: {normaldb.normalizationText(header.get('normalization'))}. "
+                + (WARNING_STYLE.format("Differs from the image: " + "; ".join(problems) + ".") if rank else ""))
+        self.dbDialogInfo.text = text
+
+    def chooseDatabase(self):
+        """Open the picker window; OK (or a double-click) picks the database of the selected row."""
+        self._fillDatabases(force=True)
+        self._selectDatabaseRow(self._database())
+        self._updateDialogInfo()
+        if not self.dbDialog.exec_():
+            return
+        folder = self._tableFolder()
+        if folder is not None and folder != self._database():
+            self._setDatabase(folder, chosen=True)
+
+    def _updatePickedLabel(self):
+        if not hasattr(self, "dbPickedLabel") or not hasattr(self, "databaseRows"):
+            return
+        folder = self._database()
+        header = self._header(folder) if folder else None
+        if header is None:
+            self.dbPickedLabel.text = "No database (regional values only)"
+            self.dbPickedLabel.toolTip = ""
+            return
+        summary = normaldb.summary(folder, header)
+        rank, problems = sn.databaseMatch(header, self._databaseImageInfo())
+        name = WARNING_STYLE.format("! " + summary["name"]) if rank else summary["name"]
+        self.dbPickedLabel.text = (f"<b>{name}</b><br>{summary['radiopharmaceutical']}, {summary['registration']}, "
+                                   f"{summary['segmentation']}, n = {summary['subjects']}")
+        self.dbPickedLabel.toolTip = folder + ("\nDiffers from the image: " + "; ".join(problems) if rank else "")
 
     def _setRowVisible(self, widget, visible):
         widget.visible = visible
@@ -260,19 +359,27 @@ class NormalizationDatabaseMixin:
     # --- normalization settings (stored with a database and on the normalized image) ----------------------
     def normalizationSettings(self):
         """The normalization settings on the page, in the categories of normaldb.NORM_KEYS."""
-        from DynamicPETRegistration import iterativeSettings
         method = self.method()
         engine = self.normEngine()
+        syn = False
+        details = {key: None for key in normaldb.NORM_DETAIL_KEYS}
         if engine == reg.ENGINE_ITERATIVE:
-            iterative = iterativeSettings(self.normIterative)
-            linear, deformable = iterative["iterativeLinear"], bool(iterative["iterativeDeformable"])
+            # the step list: a linear chain (e.g. "Affine", "Rigid+Scale+Affine"), B-spline, SyN (Burak 2026-12-10)
+            linear, deformable, syn = iterativeFromStepList(self.normStepList)
+            widgets = self.normIterative
+            details.update(spacingMm=float(widgets["spacing"].currentData or 0) or None,
+                           quality=widgets["quality"].currentData or "",
+                           gridMm=float(widgets["grid"].currentData or 0) or None if deformable else None,
+                           synPreset=(widgets["synPreset"].currentData or "") if syn else "",
+                           synSpacingMm=float(widgets["synSpacing"].currentData or 0) or None if syn else None)
         else:
             steps = [c.currentData for c in self.normStepCombos if c.currentData]
             linear = next((s for s in steps if s != "BSpline"), "")
             deformable = "BSpline" in steps
         return {"method": method, "template": "" if method == METHOD_PET_TEMPLATE else
                 (self.templateCombo.currentData or ""), "engine": engine, "linear": linear,
-                "deformable": deformable, "brainMask": bool(self.maskCheck.checked and self.maskCheck.enabled)}
+                "deformable": deformable, "brainMask": bool(self.maskCheck.checked and self.maskCheck.enabled),
+                "syn": bool(syn), **details}
 
     @staticmethod
     def usedNormalization(volume):
@@ -289,6 +396,25 @@ class NormalizationDatabaseMixin:
         if self.normResult is not None:
             self.normResult["settings"] = settings
         self._updateDatabaseInfo()
+
+    def _defaultMethod(self):
+        """The picked database's normalization settings are the page's defaults (Burak 2026-12-13: also for the
+        database picked automatically when the module opens): applied again once per database and CT/MR when the
+        method follows the data (a new CT/MR clears _methodChosen), so the data's default (CT/MR or PET to the
+        synthetic PET) never replaces the database's method; then the base rule for what the database leaves open."""
+        if hasattr(self, "methodCombo") and self.normResult is None and not getattr(self, "_methodChosen", False):
+            folder = self._database() if hasattr(self, "databaseRows") else ""
+            header = self._header(folder) if folder else None
+            if header is not None:
+                key = self._databaseDefaultsKey(folder)
+                if key != getattr(self, "_dbDefaultsKey", None):
+                    self._dbDefaultsKey = key
+                    self._applyNormalizationSettings(header)
+        NeuroWorkflowWidget._defaultMethod(self)
+
+    def _databaseDefaultsKey(self, folder):
+        anatomy = self.anatomy() if hasattr(self, "anatomy") else None
+        return (folder or "", anatomy.GetID() if anatomy is not None else "")
 
     def _applyNormalizationSettings(self, header):
         """A database's normalization settings put on the page as the default (not when the image is normalized or
@@ -322,13 +448,18 @@ class NormalizationDatabaseMixin:
             if index >= 0:
                 self.normEngineCombo.setCurrentIndex(index)
         if self.normEngine() == reg.ENGINE_ITERATIVE:
-            if norm.get("linear"):
-                combo = self.normIterative["linear"]
-                index = combo.findData(norm["linear"])
-                if index >= 0:
-                    combo.setCurrentIndex(index)
-            if norm.get("deformable") is not None:
-                self.normIterative["deformable"].checked = bool(norm["deformable"])
+            self.setNormSteps(norm.get("linear") or None,
+                              None if norm.get("deformable") is None else bool(norm["deformable"]),
+                              None if norm.get("syn") is None else bool(norm["syn"]))
+            for key, widget in (("spacingMm", "spacing"), ("quality", "quality"), ("gridMm", "grid"),
+                                ("synPreset", "synPreset"), ("synSpacingMm", "synSpacing")):
+                if norm.get(key) not in (None, ""):
+                    combo = self.normIterative[widget]
+                    index = combo.findData(norm[key])
+                    if index >= 0:
+                        combo.setCurrentIndex(index)
+                    else:
+                        logging.warning(f"Neuro: the database's {key} {norm[key]} is not offered")
         else:
             if norm.get("linear"):
                 index = self.normStepCombos[0].findData(norm["linear"])
@@ -383,8 +514,11 @@ class NormalizationDatabaseMixin:
                                      if problems else "Fits the image", qt.Qt.ToolTipRole)
         self.dbCombo.setCurrentIndex(max(0, self.dbCombo.findData(current)))
         self.dbCombo.blockSignals(False)
+        self._fillDatabaseTable()
         if not self._databaseChosen and not current:
-            best = next((folder for folder, _, rank, _ in self.databaseRows if rank == 0), "")
+            last = self._lastDatabase()
+            best = next((folder for folder, _, rank, _ in self.databaseRows if rank == 0 and folder == last), "") or \
+                next((folder for folder, _, rank, _ in self.databaseRows if rank == 0), "")
             if best:
                 self._setDatabase(best, chosen=False)
         elif current and self._header(current) is None:
@@ -393,15 +527,102 @@ class NormalizationDatabaseMixin:
         self._updateDatabaseInfo()
         self._updateTemplateChoice()
 
+    # --- the database table (Burak 2026-12-13): row 0 'No database', then one row per database ---------------
+    def _fillDatabaseTable(self):
+        if not hasattr(self, "dbTable"):
+            return
+        self._databaseSummaries = []
+        table = self.dbTable
+        table.blockSignals(True)
+        table.clearContents()
+        table.setRowCount(1 + len(self.databaseRows))
+        none = qt.QTableWidgetItem("No database (regional values only)")
+        none.setData(qt.Qt.UserRole, "")
+        table.setItem(0, 0, none)
+        for column in range(1, len(DATABASE_TABLE_COLUMNS)):
+            table.setItem(0, column, qt.QTableWidgetItem(""))
+        for index, (folder, header, rank, problems) in enumerate(self.databaseRows):
+            summary = normaldb.summary(folder, header)
+            summary["kind"] = "Predefined" if header.get("kind") == normaldb.PREDEFINED else "User defined"
+            self._databaseSummaries.append(summary)
+            tip = ("Differs from the image: " + "; ".join(problems) if problems else "Fits the image")
+            tip += f"\nNormalization: {normaldb.normalizationText(header.get('normalization'))}\n{folder}"
+            for column, (key, _) in enumerate(DATABASE_TABLE_COLUMNS):
+                text = str(summary.get(key, ""))
+                if key == "name" and rank:
+                    text = "! " + text
+                item = qt.QTableWidgetItem(text)
+                if key == "subjects":
+                    item.setTextAlignment(qt.Qt.AlignRight | qt.Qt.AlignVCenter)
+                if column == 0:
+                    item.setData(qt.Qt.UserRole, folder)
+                if rank:
+                    item.setForeground(qt.QBrush(qt.QColor("#c0392b")))
+                item.setToolTip(tip)
+                table.setItem(1 + index, column, item)
+        table.resizeColumnsToContents()
+        for column in range(table.columnCount):
+            table.setColumnWidth(column, min(table.columnWidth(column), DATABASE_COLUMN_MAX_WIDTH))
+        table.blockSignals(False)
+        self.dbFilter.setSummaries(self._databaseSummaries)
+        self._applyDatabaseFilter()
+        self._selectDatabaseRow(self._database())
+
+    def _applyDatabaseFilter(self):
+        if not hasattr(self, "dbTable"):
+            return
+        summaries = getattr(self, "_databaseSummaries", [])
+        shown = sum(self.dbFilter.matches(s) for s in summaries)
+        for index, summary in enumerate(summaries):
+            self.dbTable.setRowHidden(1 + index, not self.dbFilter.matches(summary))
+        filtered = self.dbFilter.active()
+        self.dbFilterInfo.visible = filtered
+        if filtered:
+            current = self._database()
+            hiddenPick = bool(current) and any(f == current and not self.dbFilter.matches(s)
+                                               for (f, _, _, _), s in zip(self.databaseRows, summaries))
+            self.dbFilterInfo.text = (f"{shown} of {len(summaries)} databases shown."
+                                      + (" The database picked is hidden by the filter." if hiddenPick else ""))
+
+    def _lastDatabaseMode(self):
+        return str(getattr(self, "DATABASE_MODE", "") or "static")
+
+    def _lastDatabase(self):
+        """The folder of the database picked last in this workflow ('' when none)."""
+        try:
+            return str(qt.QSettings().value(SETTINGS_LAST_DATABASE + self._lastDatabaseMode()) or "")
+        except Exception:       # noqa: BLE001
+            return ""
+
+    def _selectDatabaseRow(self, folder):
+        self._updatePickedLabel()
+        if not hasattr(self, "dbTable"):
+            return
+        table = self.dbTable
+        table.blockSignals(True)
+        try:
+            table.clearSelection()
+            for row in range(table.rowCount):
+                item = table.item(row, 0)
+                if item is not None and (item.data(qt.Qt.UserRole) or "") == (folder or ""):
+                    table.selectRow(row)
+                    break
+        finally:
+            table.blockSignals(False)
+        self._applyDatabaseFilter()
+
     def _setDatabase(self, folder, chosen=True):
         """Pick the normal database (the folder, '' for none): its normalization settings become the default of the
         Normalization page, its region settings are applied (locked)."""
         self._databaseChosen = self._databaseChosen or chosen
         self._parameter().SetParameter(DATABASE_PARAMETER, folder or "")
+        if chosen:
+            qt.QSettings().setValue(SETTINGS_LAST_DATABASE + self._lastDatabaseMode(), folder or "")
         if hasattr(self, "dbCombo"):
             self.dbCombo.blockSignals(True)
             self.dbCombo.setCurrentIndex(max(0, self.dbCombo.findData(folder or "")))
             self.dbCombo.blockSignals(False)
+            self._selectDatabaseRow(folder or "")
         header = self._header(folder)
         if hasattr(self, "spaceCombo"):
             self.refreshAtlasLibrary(save=False)        # a database whose space is not installed: 'From DB (name)'
@@ -411,6 +632,7 @@ class NormalizationDatabaseMixin:
                 slicer.util.warningDisplay(f"'{header['name']}' differs from the image: " + "; ".join(problems) + ".",
                                            windowTitle="Normal database")
             self._applyNormalizationSettings(header)
+            self._dbDefaultsKey = self._databaseDefaultsKey(folder)
             self._applyDatabaseSettings(folder, header)
             self.unlockCheck.blockSignals(True)
             self.unlockCheck.checked = False

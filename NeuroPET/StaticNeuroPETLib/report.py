@@ -190,8 +190,10 @@ class ReportMixin:
             comparison["database"] = header.get("name", "")
             groupKey = result.get("groupKey") or normaldb.MASTER
             group = next((title for k, title, _ in nr.statisticsGroups(header) if k == groupKey), groupKey)
-            comparison["normals"] = ((normaldb.MASTER_TITLE if groupKey == normaldb.MASTER else f"Age group {group}")
-                                     + (f" (n = {result.get('n')})" if result.get("n") else ""))
+            title = nr.groupTitle(groupKey, group)
+            if groupKey == normaldb.AGE_REGRESSION and result.get("age") is not None:
+                title += f" at age {result['age']:g}"
+            comparison["normals"] = title + (f" (n = {result.get('n')})" if result.get("n") else "")
             comparison["reference"] = normaldb.referenceTitle(header)
         else:
             comparison["database"] = "none (regional values only)"

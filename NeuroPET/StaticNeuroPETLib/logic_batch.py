@@ -18,7 +18,7 @@ from DICOMGatedDynamicPETLib import registration as reg
 from NeuroWorkflowLib.base import (METHOD_ANATOMY, METHOD_PET, METHOD_PET_TEMPLATE, NORMALIZATION_ENGINE,
                                    NORMALIZATION_ITERATIVE_DEFORMABLE, NORMALIZATION_ITERATIVE_LINEAR,
                                    NORMALIZATION_STEPS, NORMALIZATION_WORKING_MM, PET_TEMPLATE_ATTRIBUTE, _ijkToRas,
-                                   _vtkMatrix)
+                                   _vtkMatrix, iterativeChainSettings, applyNormDetails)
 from NeuroPETLib import neuro, normaldb, staticneuro as sn, templatebuild as tb
 
 from StaticNeuroPETLib.constants import BATCH_PET_FALLBACK, BATCH_SKIP, NORMALIZATION_ATTRIBUTE, TEMPLATE_KEY_ATTRIBUTE
@@ -120,9 +120,8 @@ class BatchLogicMixin:
                                      hasTemplate)
         settings = self.defaultSettings(plan["method"])
         if plan["engine"] == reg.ENGINE_ITERATIVE:
-            settings.update(engine=reg.ENGINE_ITERATIVE, iterativeLinear=plan["linear"],
-                            iterativeDeformable=plan["deformable"],
-                            steps=reg.iterativeSteps(plan["linear"], plan["deformable"]))
+            settings.update(iterativeChainSettings(plan["linear"], plan["deformable"], plan.get("syn")))
+            applyNormDetails(settings, plan)
         else:
             steps = reg.validateSteps([plan["linear"]] + (["BSpline"] if plan["deformable"] else []))
             settings.update(engine=reg.ENGINE_BRAINSFIT, steps=steps,
@@ -273,7 +272,8 @@ class BatchLogicMixin:
                 notes.append("age not known")
             # the transform first: addSubject writing the subject's row is the last step (a failure before it is
             # undone by restoring the subject's folder)
-            tb.writeCurrent(folder, subjectId, result["linear"], template.GetName(), result.get("bspline") is not None)
+            tb.writeCurrent(folder, subjectId, result["linear"], template.GetName(),
+                            result.get("bspline") is not None, result.get("volumeChange"))
             row = self.addSubject(folder, header, normalized, subjectId, gridPath, age, sex, used, replace,
                                   native=native, anatomy=normalizedAnatomy, contrast=contrast,
                                   anatomyNative=anatomyNative, placement=placement)
@@ -324,9 +324,10 @@ class BatchLogicMixin:
         norm0 = dict(normaldb.emptyNormalization(), **(header.get("normalization") or {}))
         norm0.update(method=normaldb.NORM_PET, template=normaldb.normalizationTarget(header))
         plan, settings = self.batchPlan(dict(header, normalization=norm0), None)
-        plan = dict(plan, deformable=False)
+        plan = dict(plan, deformable=False, syn=False)
         if settings.get("engine") == reg.ENGINE_ITERATIVE:
-            settings.update(iterativeDeformable=False, steps=reg.iterativeSteps(plan["linear"], False))
+            settings.update(iterativeChainSettings(plan["linear"], False, False))
+            applyNormDetails(settings, plan)
         else:
             steps = [s for s in settings["steps"] if s != "BSpline"] or ["Affine"]
             settings.update(steps=steps, resample=list(settings.get("resample") or [True] * len(steps))[:len(steps)])
@@ -461,6 +462,246 @@ class BatchLogicMixin:
                 except Exception:
                     logging.exception("Static Neuro template: could not set the template of the last pass")
         return rows, logPath, stopped
+
+    def buildTemplateFromMaps(self, folder, atlas=None, coregister=True, maxPasses=tb.MAX_PASSES, stopMm=tb.STOP_MM,
+                              qc=True, progress=None):
+        """A template of a user defined database from its subjects' maps as they are now (Burak 2026-12-10: e.g.
+        after a Normalize again with SyN; no native image needed). Pass 0: the mean of the maps (smoothed with the
+        database's FWHM; with their CT / MR means). coregister False: that mean becomes the database's template and
+        nothing else changes. coregister True: each next pass registers every subject's map as it was at the start
+        (a copy in templates/start/) to the previous mean with the database's linear steps (no B-spline / SyN),
+        starting from its last correction; the group's average correction is taken out (the template cannot grow or
+        move), every map is resampled once from its start copy through its correction and replaced, and the new mean
+        is saved (templates/pass_<k>.nii.gz). Stops as buildTemplate (stopMm, maxPasses, progress False); the last
+        complete pass becomes the database's normalization template (PET to PET). Returns (log rows, log path,
+        stopped)."""
+        import shutil
+        header = normaldb.readHeader(folder)
+        if header.get("kind") != normaldb.USER_DEFINED:
+            raise ValueError("A template is built for user defined databases only.")
+        atlas = atlas or neuro.atlasFiles(header.get("space"))
+        gridPath = sn.referenceMaskPath(folder, header)
+        if not gridPath:
+            raise ValueError(f"'{header['name']}' has no reference mask (reference_mask in its folder).")
+        subjects = [s for s in normaldb.readSubjects(folder)
+                    if s.get("suvFile") and os.path.isfile(os.path.join(folder, s["suvFile"]))]
+        if len(subjects) < 2:
+            raise ValueError("The template needs the maps of at least two subjects.")
+        ids = [s["id"] for s in subjects]
+        byId = {s["id"]: s for s in subjects}
+        spaceName = neuro.spaceTitle(header.get("space"))
+        scaleMask = None        # the brain mask: the MR means' scale, the skull strip of the target
+        if neuro.BRAIN_MASK in atlas:
+            scaleMask = self.loadAtlasVolume(atlas[neuro.BRAIN_MASK], name=f"{spaceName} brain mask")
+        anatomy = None
+        if qc and coregister and "T1" in atlas:
+            t1 = self.loadAtlasVolume(atlas["T1"], name=f"{spaceName} T1")
+            anatomy = (sn.rasArray(slicer.util.arrayFromVolume(t1), _ijkToRas(t1)), tuple(_ijkToRas(t1).ravel()))
+        qcFolder = os.path.join(folder, "qc")
+        os.makedirs(qcFolder, exist_ok=True)
+        logPath = os.path.join(qcFolder, tb.ITERATIONS_LOG)
+        rows, previous, previousTemplate, isConverged, lastPass, lastAnatomy = [], {}, None, False, None, {}
+        stopped, target, startDir = False, None, os.path.join(folder, tb.TEMPLATES_DIR, tb.START_DIR)
+
+        def savePass(passIndex, current, drift, failed, start, targetName):
+            templateArray, geometry = self._meanSubjectMap(folder, normaldb.readHeader(folder), list(current))
+            relative = tb.templateFile(passIndex)
+            self._saveArray(templateArray, geometry, os.path.join(folder, relative))
+            anatomyTemplates = {}
+            for contrast, (array, anatomyGeometry, n) in self._meanAnatomyMaps(
+                    folder, normaldb.readHeader(folder), list(current), scaleMask).items():
+                anatomyRelative = tb.templateFile(passIndex, contrast)
+                self._saveArray(array, anatomyGeometry, os.path.join(folder, anatomyRelative))
+                anatomyTemplates[contrast] = {"file": os.path.join(folder, anatomyRelative), "n": n}
+            moved = tb.passStatistics(current, previous) if passIndex else {"n": 0, "meanMm": "", "maxMm": ""}
+            row = {"pass": passIndex, "target": targetName, "subjects": len(current), "failed": len(failed),
+                   "meanMoveMm": _fmt(moved["meanMm"]), "maxMoveMm": _fmt(moved["maxMm"]),
+                   "driftScale": _fmt(tb.scaleOf(drift), 4),
+                   "driftShiftMm": _fmt(float(np.linalg.norm(drift[:3, 3])), 2),
+                   "templateCorrelation": _fmt(tb.correlation(templateArray, previousTemplate), 5)
+                   if previousTemplate is not None else "",
+                   "seconds": f"{time.time() - start:.0f}", "failures": failed}
+            rows.append(row)
+            tb.writeIterationsLog(logPath, rows)
+            logging.info(f"Static Neuro template from the maps: pass {passIndex} {row}")
+            return templateArray, relative, anatomyTemplates, moved
+
+        # pass 0: the mean of the maps as they are
+        start = time.time()
+        current = {i: np.eye(4) for i in ids}
+        templateArray, relative, anatomyTemplates, _ = savePass(0, current, np.eye(4), [], start, "current maps")
+        lastPass, lastAnatomy, previous, previousTemplate = 0, anatomyTemplates, current, templateArray
+        if not coregister:
+            normaldb.useTemplate(folder, os.path.join(folder, relative), n=len(ids), iteration=0,
+                                 built="currentMean", passes=1, converged=True, anatomy=lastAnatomy)
+            return rows, logPath, False
+        # the registration: the database's linear steps (iterative engine) or its BRAINSFit steps without B-spline
+        # (its PET method's settings: a PET map to a PET mean)
+        norm = dict(normaldb.emptyNormalization(), **(header.get("normalization") or {}))
+        norm.update(method=normaldb.NORM_PET, template=normaldb.normalizationTarget(header))
+        plan, settings = self.batchPlan(dict(header, normalization=norm), None)
+        plan = dict(plan, deformable=False, syn=False)
+        if settings.get("engine") == reg.ENGINE_ITERATIVE:
+            settings.update(iterativeChainSettings(plan["linear"], False, False))
+            applyNormDetails(settings, plan)
+        else:
+            steps = [s for s in settings["steps"] if s != "BSpline"] or ["Affine"]
+            settings.update(steps=steps, resample=list(settings.get("resample") or [True] * len(steps))[:len(steps)])
+        stepSettings = dict(settings, initialization="Off")
+        # the maps (and CT / MR) as they are now: every pass starts from these copies (one resampling each)
+        if os.path.isdir(startDir):
+            shutil.rmtree(startDir)
+        os.makedirs(startDir)
+        startTexts = {}
+        for subject in subjects:
+            shutil.copyfile(os.path.join(folder, subject["suvFile"]), os.path.join(folder, tb.startFile(subject["id"])))
+            contrast, path = subject.get("anatomy"), normaldb.anatomyPath(folder, subject)
+            if contrast and path:
+                shutil.copyfile(path, os.path.join(folder, tb.startFile(subject["id"], contrast)))
+            startTexts[subject["id"]] = (subject.get("normalization") or "").split("; coregistered to the mean")[0]
+        try:
+            for passIndex in range(1, int(maxPasses)):
+                start = time.time()
+                if target is not None and slicer.mrmlScene.IsNodePresent(target):
+                    slicer.mrmlScene.RemoveNode(target)
+                target = slicer.util.loadVolume(os.path.join(folder, relative), {
+                    "show": False, "name": f"{header['name']} template pass {passIndex - 1}"})
+                mask = None
+                if plan["brainMask"] and scaleMask is not None and \
+                        target.GetImageData().GetDimensions() == scaleMask.GetImageData().GetDimensions():
+                    mask = scaleMask
+                todo = list(previous)
+                current, failed = {}, []
+                for index, subjectId in enumerate(todo):
+                    label = f"Pass {passIndex}: registering {subjectId} to the mean ({index + 1} / {len(todo)})"
+                    if progress is not None and not progress(index, len(todo), label):
+                        stopped = True
+                        break
+                    try:
+                        matrix = self._startMapRegister(folder, subjectId, target, stepSettings, mask,
+                                                        previous[subjectId],
+                                                        lambda s, n, t, i=index, text=label: progress is None
+                                                        or progress(i, len(todo), f"{text}: {t}"))
+                    except Exception as error:
+                        logging.exception(f"Static Neuro template: {subjectId} failed in pass {passIndex}")
+                        failed.append(f"{subjectId}: {error}")
+                        matrix = previous[subjectId]
+                    if matrix is False:
+                        stopped = True
+                        break
+                    current[subjectId] = matrix
+                if stopped or len(current) < 2:
+                    if not stopped:
+                        raise ValueError(f"Pass {passIndex}: fewer than two subjects registered.")
+                    break
+                current, drift = tb.driftCorrected(current, {i: np.eye(4) for i in current})
+                resampled = []
+                try:
+                    for index, (subjectId, matrix) in enumerate(current.items()):
+                        text = (f"Pass {passIndex}: resampling {subjectId} ({index + 1} / {len(current)})"
+                                + ("; stopping after this pass" if stopped else ""))
+                        if progress is not None and not progress(index, len(current), text):
+                            stopped = True      # the pass is finished first: every subject on the same pass
+                        resampled.append(subjectId)
+                        self._startMapResample(folder, byId[subjectId], matrix, gridPath, passIndex,
+                                               startTexts[subjectId], anatomy, qcFolder)
+                        tb.writeMeanCoregistration(folder, subjectId, passIndex, matrix)
+                except Exception:
+                    for subjectId in resampled:        # back to the pass before
+                        try:
+                            self._startMapResample(folder, byId[subjectId], previous[subjectId], gridPath,
+                                                   passIndex - 1, startTexts[subjectId], None, qcFolder)
+                            tb.writeMeanCoregistration(folder, subjectId, passIndex - 1, previous[subjectId])
+                        except Exception:
+                            logging.exception(f"Static Neuro template: could not put {subjectId} back")
+                    raise
+                templateArray, relative, anatomyTemplates, moved = savePass(passIndex, current, drift, failed, start,
+                                                                            target.GetName())
+                lastPass, lastAnatomy = passIndex, anatomyTemplates
+                previous, previousTemplate = current, templateArray
+                if tb.converged(moved, stopMm):
+                    isConverged = True
+                    break
+                if stopped:
+                    break
+        finally:
+            if target is not None and slicer.mrmlScene.IsNodePresent(target):
+                slicer.mrmlScene.RemoveNode(target)
+            try:
+                normaldb.useTemplate(folder, os.path.join(folder, tb.templateFile(lastPass)), n=len(previous),
+                                     iteration=lastPass, built="coregistered", passes=lastPass + 1,
+                                     converged=isConverged, anatomy=lastAnatomy)
+            except Exception:
+                logging.exception("Static Neuro template: could not set the template of the last pass")
+            shutil.rmtree(startDir, ignore_errors=True)
+        return rows, logPath, stopped
+
+    def _startMapRegister(self, folder, subjectId, target, settings, mask, start, progress):
+        """A subject's start map (templates/start/) registered to target from correction start: its correction (to
+        parent); False when stopped."""
+        volume = slicer.util.loadVolume(os.path.join(folder, tb.startFile(subjectId)),
+                                        {"show": False, "name": f"{subjectId} (template start)"})
+        if volume is None:
+            raise RuntimeError(f"Could not load the start map of {subjectId}")
+        result = None
+        try:
+            startMatrix = np.asarray(start, dtype=float)
+            volume.SetIJKToRASMatrix(_vtkMatrix(startMatrix @ _ijkToRas(volume)))
+            result = self.normalize(volume, target, METHOD_PET_TEMPLATE, None, settings, mask, progress)
+            if result.get("stopped") or not result.get("steps"):
+                return False
+            return np.asarray(result["linear"], dtype=float) @ startMatrix
+        finally:
+            for node in (volume, (result or {}).get("bspline")):
+                if node is not None and slicer.mrmlScene.IsNodePresent(node):
+                    slicer.mrmlScene.RemoveNode(node)
+
+    def _startMapResample(self, folder, subject, matrix, gridPath, passIndex, normalizationText, qcAnatomy, qcFolder):
+        """A subject's start map (and CT / MR) moved by matrix, resampled once onto the database grid and replaced in
+        the database (its native images kept); its normalization text says the correction."""
+        scene = slicer.mrmlScene
+        subjectId = subject["id"]
+        nodes = []
+        try:
+            volume = slicer.util.loadVolume(os.path.join(folder, tb.startFile(subjectId)),
+                                            {"show": False, "name": f"{subjectId} (template start)"})
+            if volume is None:
+                raise RuntimeError(f"Could not load the start map of {subjectId}")
+            nodes.append(volume)
+            volume.SetIJKToRASMatrix(_vtkMatrix(np.asarray(matrix, dtype=float) @ _ijkToRas(volume)))
+            volume.SetAttribute(sn.IMPORTED_ATTRIBUTE, subject.get("source") or subjectId)
+            anatomy, contrast = None, subject.get("anatomy") or ""
+            anatomyStart = os.path.join(folder, tb.startFile(subjectId, contrast)) if contrast else ""
+            if anatomyStart and os.path.isfile(anatomyStart):
+                anatomy = slicer.util.loadVolume(anatomyStart, {"show": False})
+                nodes.append(anatomy)
+                if anatomy is not None:
+                    anatomy.SetIJKToRASMatrix(_vtkMatrix(np.asarray(matrix, dtype=float) @ _ijkToRas(anatomy)))
+            header = normaldb.readHeader(folder)
+            self.addSubject(folder, header, volume, subjectId, gridPath, sn.parseAge(subject.get("age")),
+                            sn.parseSex(subject.get("sex")), None, True, anatomy=anatomy, contrast=contrast)
+            text = normalizationText + (f"; coregistered to the mean (linear, pass {passIndex})" if passIndex else "")
+            rows = normaldb.readSubjects(folder)
+            for row in rows:
+                if row.get("id") == subjectId:
+                    for key, value in subject.items():      # the columns addSubject does not write are kept
+                        if value and not row.get(key):
+                            row[key] = value
+                    row["normalization"] = text
+            normaldb.writeSubjects(folder, rows)
+            if qcAnatomy is not None:
+                written = next((r for r in rows if r.get("id") == subjectId), {})
+                node = slicer.util.loadVolume(os.path.join(folder, written.get("suvFile", "")), {"show": False})
+                nodes.append(node)
+                try:
+                    self.writeQcPicture(os.path.join(qcFolder, normaldb.safeName(subjectId) + "_qc.png"), node,
+                                        qcAnatomy)
+                except Exception:
+                    logging.exception(f"Static Neuro template: no QC picture of {subjectId}")
+        finally:
+            for node in nodes:
+                if node is not None and scene.IsNodePresent(node):
+                    scene.RemoveNode(node)
 
     def _templateTakeBack(self, folder, header, itemOf, byId, subjectIds, previous, passIndex, plan, gridTemplate,
                           gridPath, qcAnatomy, qcFolder):

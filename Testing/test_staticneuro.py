@@ -159,7 +159,10 @@ def test_batch_helpers(tmp_path):
     defaults = {"iterative": ("Affine", False), "brainsfit": ("ScaleSkewVersor3D", True)}
     plan = sn.batchNormalization(None, "T1", "iterative", defaults)
     assert plan == {"method": "pet", "template": "T1", "engine": "iterative", "linear": "Affine",
-                    "deformable": False, "brainMask": True}
+                    "deformable": False, "brainMask": True, "syn": False, "spacingMm": None, "quality": "",
+                    "gridMm": None, "synPreset": "", "synSpacingMm": None}
+    assert sn.batchNormalization({"syn": True, "linear": "Rigid+Scale+Affine"}, "T1", "iterative",
+                                 defaults)["syn"] is True
     plan = sn.batchNormalization({"template": "GM", "engine": "brainsfit", "brainMask": False}, "T1", "iterative",
                                  defaults)
     assert plan["template"] == "GM" and plan["linear"] == "ScaleSkewVersor3D" and plan["deformable"] is True

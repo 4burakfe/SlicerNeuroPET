@@ -22,6 +22,15 @@ import numpy as np
 from . import normaldb
 
 TEMPLATES_DIR = "templates"
+# How a template is built (Burak 2026-12-10): from the native images (pass 0 to the MNI target, then to the group's
+# mean), the mean of the subjects' maps as they are (no registration), or the maps as they are (hardened, e.g. after a
+# Normalize again with SyN) registered to their own mean, pass after pass (linear corrections on top of them)
+BUILD_NATIVE, BUILD_MEAN, BUILD_COREGISTER = "native", "mean", "coregister"
+BUILD_MODES = ((BUILD_COREGISTER, "Coregister subjects to the mean (iterative)"),
+               (BUILD_MEAN, "Build without re-register (mean of the current maps)"),
+               (BUILD_NATIVE, "Re-register from the native images (iterative, linear only)"))
+DEFAULT_BUILD_MODE = BUILD_COREGISTER
+START_DIR = "start"     # templates/start/: the maps as they were before a coregister build (removed at its end)
 ITERATIONS_LOG = "template_iterations.csv"     # in <database>/qc/
 MAX_PASSES = 5          # pass 0 (to the MNI target) and up to 4 passes to the group's own template
 STOP_MM = 0.5           # mean RMS corner displacement between two passes below this: converged
@@ -127,13 +136,37 @@ def writeTransform(folder, subjectId, passIndex, matrix, source=""):
     return path
 
 
-def writeCurrent(folder, subjectId, matrix, target, deformable=False):
+def writeCurrent(folder, subjectId, matrix, target, deformable=False, volumeChange=None):
     """The matrix the subject's maps were last made with (native image to the MNI space, to parent; the linear part
-    when a deformable part was used too) in its transform.json, with the template it was registered to."""
+    when a deformable part was used too) in its transform.json, with the template it was registered to, and the
+    normalization's volume change (volumeChange: the Neuro workflow's normalizationVolumeChange; affine det / scales,
+    SyN statistics) when given."""
     path = transformPath(folder, subjectId)
     document = readTransforms(folder, subjectId) or {"id": subjectId, "passes": []}
     document["current"] = {"matrix": [float(v) for v in np.asarray(matrix, dtype=float).ravel()],
                            "target": str(target or ""), "deformable": bool(deformable), "made": normaldb.now()}
+    if volumeChange:
+        document["current"]["volumeChange"] = volumeChange
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    normaldb.writeText(path, json.dumps(document, indent=1))
+    return path
+
+
+def startFile(subjectId, contrast=None):
+    """Relative path of a subject's map (contrast: its CT / MR) as it was before a coregister build."""
+    return (f"{TEMPLATES_DIR}/{START_DIR}/{normaldb.safeName(subjectId)}"
+            + (f"_{normaldb.safeName(contrast)}" if contrast else "_SUV") + ".nii.gz")
+
+
+def writeMeanCoregistration(folder, subjectId, passIndex, matrix):
+    """A coregister build's correction of a pass (the subject's map as it was, to the group's mean; to parent) in the
+    subject's transform.json ("meanCoregistration"); "current" (native to MNI) is left as it is: the maps are that
+    normalization followed by this correction."""
+    path = transformPath(folder, subjectId)
+    document = readTransforms(folder, subjectId) or {"id": subjectId, "passes": []}
+    document["meanCoregistration"] = {"pass": int(passIndex), "made": normaldb.now(),
+                                      "matrix": [float(v) for v in np.asarray(matrix, dtype=float).ravel()],
+                                      "note": "applied to the subject's map as it was (after its normalization)"}
     os.makedirs(os.path.dirname(path), exist_ok=True)
     normaldb.writeText(path, json.dumps(document, indent=1))
     return path

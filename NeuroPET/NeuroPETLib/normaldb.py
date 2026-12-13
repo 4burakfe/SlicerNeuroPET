@@ -27,9 +27,11 @@ import datetime
 import gzip
 import io
 import json
+import math
 import os
 import re
 import shutil
+import time
 import zipfile
 
 import numpy as np
@@ -159,9 +161,75 @@ DB_TEMPLATE_PREFIX = "db:"
 DB_PET = DB_TEMPLATE_PREFIX + "PET"         # the database's PET template (else its master mean): PET to PET
 ANATOMY_REFERENCE_VALUE = 100.0             # an MR is scaled to this median (brain) before it is averaged
 NORM_ENGINES = (("", "Not specified"), ("brainsfit", "BRAINSFit"), ("iterative", "Iterative multi-resolution"))
-NORM_LINEAR = (("", "Not specified"), ("Rigid", "Rigid"), ("ScaleSkewVersor3D", "Rigid + scale + skew"),
-               ("Affine", "Affine"))
-NORM_KEYS = ("method", "template", "engine", "linear", "deformable", "brainMask")
+# The iterative engine's linear stages, run one after the other in this order (Burak 2026-12-10): rigid always, the
+# others optional. A chain is kept in "linear" as its steps joined by '+' (e.g. "Rigid+Scale+Affine"); the plain
+# chains keep their old names: "Rigid" (rigid only) and "Affine" (rigid then affine).
+LINEAR_STEPS = ("Rigid", "Scale", "ScaleSkew", "Affine")
+LINEAR_STEP_TITLES = {"Rigid": "Rigid", "Scale": "Rigid + scale", "ScaleSkew": "Rigid + scale + skew",
+                      "Affine": "Affine"}
+
+
+def linearChainKey(steps):
+    """The "linear" value of a chain of linear steps (LINEAR_STEPS, rigid first)."""
+    steps = [s for s in (steps or []) if s in LINEAR_STEPS]
+    if steps in ([], ["Rigid"]):
+        return "Rigid"
+    if steps == ["Rigid", "Affine"]:
+        return "Affine"
+    return "+".join(["Rigid"] + [s for s in steps if s != "Rigid"])
+
+
+def linearChainSteps(key):
+    """The linear steps of a "linear" value: "Rigid", "Affine" (rigid then affine), a '+' chain, or BRAINSFit's
+    ScaleSkewVersor3D (rigid then scale + skew). ValueError for anything else."""
+    key = (key or "").strip()
+    if key in ("", "Rigid"):
+        return ["Rigid"]
+    if key == "Affine":
+        return ["Rigid", "Affine"]
+    if key == "ScaleSkewVersor3D":
+        return ["Rigid", "ScaleSkew"]
+    steps = [part.strip() for part in key.split("+") if part.strip()]
+    if not steps or steps[0] != "Rigid" or any(s not in LINEAR_STEPS for s in steps):
+        raise ValueError(f"Unknown linear stage '{key}'.")
+    order = [LINEAR_STEPS.index(s) for s in steps]
+    if any(b <= a for a, b in zip(order, order[1:])):
+        raise ValueError(f"The linear stages of '{key}' are not in the order rigid, scale, scale + skew, affine.")
+    return steps
+
+
+def linearChainTitle(key):
+    try:
+        return ", then ".join(LINEAR_STEP_TITLES[s] for s in linearChainSteps(key))
+    except ValueError:
+        return key
+
+
+def _linearChoices():
+    """NORM_LINEAR: the plain choices, then every chain of the iterative engine."""
+    import itertools
+    choices = [("", "Not specified"), ("Rigid", "Rigid"), ("ScaleSkewVersor3D", "Rigid + scale + skew (BRAINSFit)"),
+               ("Affine", "Affine")]
+    optional = LINEAR_STEPS[1:]
+    for count in range(1, len(optional) + 1):
+        for combination in itertools.combinations(optional, count):
+            key = linearChainKey(["Rigid"] + list(combination))
+            if key not in dict(choices):
+                choices.append((key, linearChainTitle(key)))
+    return tuple(choices)
+
+
+NORM_LINEAR = _linearChoices()
+# "syn": a SyN (ANTs) step after the linear stages and the B-spline; the iterative engine's details (final
+# resolution, quality, B-spline grid) and SyN's (strength, resolution) are kept too (Burak 2026-12-10; were module
+# constants before)
+NORM_DETAIL_KEYS = ("spacingMm", "quality", "gridMm", "synPreset", "synSpacingMm")
+NORM_KEYS = ("method", "template", "engine", "linear", "deformable", "brainMask", "syn") + NORM_DETAIL_KEYS
+NORM_SPACINGS = ((4.0, "4 mm"), (3.0, "3 mm"), (2.0, "2 mm"), (1.5, "1.5 mm"), (1.0, "1 mm"))
+NORM_QUALITIES = (("Fastest", "Fastest"), ("Fast", "Fast"), ("Standard", "Standard"), ("Thorough", "Thorough"))
+NORM_GRIDS = ((80.0, "80 mm"), (50.0, "50 mm"), (30.0, "30 mm"), (20.0, "20 mm"), (10.0, "10 mm"))
+NORM_SYN_PRESETS = (("Gentle", "Gentle"), ("Standard", "Standard"), ("Strong", "Strong"))
+NORM_SYN_SPACINGS = ((4.0, "4 mm"), (3.0, "3 mm"), (2.0, "2 mm"), (1.5, "1.5 mm"))
 # the methods of a dynamic database: its summed image is normalized (the frames follow with the same transform)
 DYNAMIC_NORM_METHODS = (("", "Not specified"), (NORM_PET, "Summed PET to MR template"),
                         (NORM_ANATOMY, "CT/MR to MR template, same transform to the series"),
@@ -448,6 +516,177 @@ def ageSummary(ages):
 
 
 # ---------------------------------------------------------------------------
+# Age effect: age groups (stratified) or a voxel-wise linear regression on age
+# ---------------------------------------------------------------------------
+AGE_MODEL_NONE, AGE_MODEL_GROUPS, AGE_MODEL_REGRESSION = "none", "groups", "regression"
+AGE_MODELS = ((AGE_MODEL_NONE, "None (all subjects)"), (AGE_MODEL_GROUPS, "Age groups"),
+              (AGE_MODEL_REGRESSION, "Age regression"))
+AGE_REGRESSION = "age_regression"           # the statistics group key of the regression
+AGE_REGRESSION_TITLE = "Age regression"
+AGE_REGRESSION_MINIMUM = 3                  # subjects with an age (the residual SD has n - 2 degrees of freedom)
+
+
+def ageModels(header):
+    """The age models a database can compare with: none always, groups when age stratified, regression when its
+    age regression is calculated (dynamic databases: no regression)."""
+    out = [AGE_MODEL_NONE]
+    if (header or {}).get("ageStratified"):
+        out.append(AGE_MODEL_GROUPS)
+    if (header or {}).get("ageRegression") and not isDynamic(header or {}):
+        out.append(AGE_MODEL_REGRESSION)
+    return out
+
+
+def ageModel(header):
+    """The database's default age model, one of ageModels(header) (none when the chosen one is not enabled)."""
+    header = header or {}
+    if "ageModel" not in header:        # made before the age models: the age groups when stratified
+        return AGE_MODEL_GROUPS if header.get("ageStratified") else AGE_MODEL_NONE
+    model = header.get("ageModel") or AGE_MODEL_NONE
+    return model if model in ageModels(header) else AGE_MODEL_NONE
+
+
+def ageModelText(header):
+    """Table text of the age effect of a database: its default model first, then the others it has."""
+    models = ageModels(header)
+    if len(models) == 1:
+        return "No"
+    groups = (header or {}).get("ageGroups") or []
+    texts = {AGE_MODEL_NONE: "none",
+             AGE_MODEL_GROUPS: "groups " + ", ".join(ageGroupText(g) for g in groups) if groups else "groups",
+             AGE_MODEL_REGRESSION: "regression"}
+    default = ageModel(header)
+    others = [texts[m] for m in models if m != default and m != AGE_MODEL_NONE]
+    text = texts[default][0].upper() + texts[default][1:] + " (default)"
+    return text + ("; " + ", ".join(others) if others else "")
+
+
+class RunningRegression:
+    """Voxel-wise (or vertex-wise) linear regression of maps on age, the maps added one at a time: intercept at
+    the mean age, slope per year, residual SD (n - 2) and R^2. ages: {subject id: age in years}."""
+
+    def __init__(self, ages):
+        self.ages = {k: float(v) for k, v in (ages or {}).items() if v is not None}
+        self.n = 0
+        self.sumAge = self.sumAge2 = 0.0
+        self.agesSeen = []
+        self.total = self.totalAge = self.squares = None
+
+    def add(self, array, subjectId=None):
+        age = self.ages.get(subjectId)
+        if age is None:
+            return
+        array = np.asarray(array, dtype=np.float64)
+        if self.total is None:
+            self.total, self.totalAge, self.squares = (np.zeros_like(array) for _ in range(3))
+        elif array.shape != self.total.shape:
+            raise ValueError(f"A map of shape {array.shape} does not fit the others {self.total.shape}.")
+        self.total += array
+        self.totalAge += age * array
+        self.squares += array * array
+        self.sumAge += age
+        self.sumAge2 += age * age
+        self.agesSeen.append(age)
+        self.n += 1
+
+    def _check(self):
+        if self.n < AGE_REGRESSION_MINIMUM:
+            raise ValueError(f"The age regression needs at least {AGE_REGRESSION_MINIMUM} subjects with an age.")
+        if self.sxx() <= 0:
+            raise ValueError("The age regression needs subjects of different ages.")
+
+    def meanAge(self):
+        return self.sumAge / self.n
+
+    def sxx(self):
+        return self.sumAge2 - self.sumAge * self.sumAge / self.n
+
+    def _parts(self):
+        self._check()
+        n, meanAge, sxx = self.n, self.meanAge(), self.sxx()
+        sxy = self.totalAge - meanAge * self.total
+        syy = np.clip(self.squares - self.total * self.total / n, 0, None)
+        slope = sxy / sxx
+        residual = np.clip(syy - slope * sxy, 0, None)
+        return slope, sxy, syy, residual
+
+    def mean(self):
+        """The intercept: the expected value at the mean age."""
+        self._check()
+        return (self.total / self.n).astype(np.float32)
+
+    def slope(self):
+        return self._parts()[0].astype(np.float32)
+
+    def sd(self):
+        """The residual SD (n - 2)."""
+        residual = self._parts()[3]
+        return np.sqrt(residual / (self.n - 2)).astype(np.float32)
+
+    def r2(self):
+        slope, sxy, syy, _ = self._parts()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r2 = np.where(syy > 0, slope * sxy / np.where(syy > 0, syy, 1.0), 0.0)
+        return np.clip(r2, 0, 1).astype(np.float32)
+
+    def model(self):
+        """{"n", "meanAge", "sxx", "ageMin", "ageMax"}: what the review needs for the prediction interval."""
+        self._check()
+        return {"n": self.n, "meanAge": round(self.meanAge(), 4), "sxx": round(self.sxx(), 4),
+                "ageMin": round(min(self.agesSeen), 1), "ageMax": round(max(self.agesSeen), 1)}
+
+
+def regressionValues(values, ages):
+    """Linear regression of one value per subject on age: [intercept at the mean age, residual SD, n, slope per
+    year, R^2, p of the slope, mean age, Sxx]; None with fewer than AGE_REGRESSION_MINIMUM pairs or one age."""
+    pairs = [(float(a), float(v)) for a, v in zip(ages, values)
+             if a is not None and v is not None and np.isfinite(v)]
+    if len(pairs) < AGE_REGRESSION_MINIMUM:
+        return None
+    age, value = (np.array(c, dtype=np.float64) for c in zip(*pairs))
+    n = len(pairs)
+    meanAge = float(age.mean())
+    sxx = float(((age - meanAge) ** 2).sum())
+    if sxx <= 0:
+        return None
+    sxy = float(((age - meanAge) * (value - value.mean())).sum())
+    syy = float(((value - value.mean()) ** 2).sum())
+    slope = sxy / sxx
+    residual = max(syy - slope * sxy, 0.0)
+    sres = math.sqrt(residual / (n - 2))
+    r2 = min(max(slope * sxy / syy, 0.0), 1.0) if syy > 0 else 0.0
+    p = None
+    if n > 2:
+        se = sres / math.sqrt(sxx)
+        if se > 0:
+            try:
+                from scipy import stats
+                p = float(2 * stats.t.sf(abs(slope / se), n - 2))
+            except ImportError:
+                p = None
+        else:
+            p = 0.0 if slope else 1.0
+    return [float(value.mean()), sres, n, slope, r2, p, meanAge, sxx]
+
+
+def ageAdjustment(model, age):
+    """(shift, factor) of the normals of an age regression for a patient's age: expected = intercept + slope *
+    shift; SD x factor, so that the Crawford-Howell t (z / sqrt(1 + 1/n)) is the prediction interval t
+    (x - expected) / (s * sqrt(1 + 1/n + shift^2 / Sxx)). Age None: the mean age (shift 0)."""
+    n = int(model.get("n") or 0)
+    sxx = float(model.get("sxx") or 0)
+    if age is None or n < 1 or sxx <= 0:
+        return 0.0, 1.0
+    shift = float(age) - float(model.get("meanAge") or 0)
+    return shift, math.sqrt((1 + 1 / n + shift * shift / sxx) / (1 + 1 / n))
+
+
+def regressionFileKeys():
+    """The extra maps of the age regression group, besides 'mean' (intercept) and 'sd' (residual SD)."""
+    return ("slope", "r2")
+
+
+# ---------------------------------------------------------------------------
 # Normalization settings
 # ---------------------------------------------------------------------------
 def databaseTemplateKey(volume):
@@ -487,7 +726,8 @@ def databaseTemplateKeys(volumes, method, contrast=None):
 
 
 def emptyNormalization():
-    return {"method": "", "template": "", "engine": "", "linear": "", "deformable": None, "brainMask": None}
+    return {"method": "", "template": "", "engine": "", "linear": "", "deformable": None, "brainMask": None,
+            "syn": None, "spacingMm": None, "quality": "", "gridMm": None, "synPreset": "", "synSpacingMm": None}
 
 
 def isSpecified(normalization):
@@ -515,9 +755,67 @@ def normalizationText(normalization):
         parts.append(dict(NORM_LINEAR).get(n["linear"], n["linear"]))
     if n["deformable"] is not None:
         parts.append(_yesNo(n["deformable"], "then deformable", "no deformable"))
+    if n["syn"]:
+        parts.append("then SyN (ANTs"
+                     + (f", {n['synPreset']}" if n["synPreset"] else "")
+                     + (f", {n['synSpacingMm']:g} mm" if n["synSpacingMm"] else "") + ")")
+    if n["spacingMm"]:
+        parts.append(f"final resolution {n['spacingMm']:g} mm")
+    if n["quality"]:
+        parts.append(f"{n['quality']} quality")
+    if n["gridMm"] and n["deformable"]:
+        parts.append(f"B-spline grid {n['gridMm']:g} mm")
     if n["brainMask"] is not None:
         parts.append(_yesNo(n["brainMask"], "skull-stripped template", "whole template"))
     return ", ".join(parts) if parts else "Not specified"
+
+
+def registrationTitle(normalization):
+    """The last step of a database's normalization (the database picker's 'Registration' column, Burak 2026-12-13):
+    'SyN (Gentle)', 'B-spline', 'Affine', 'Rigid + scale + skew', 'Rigid + scale', 'Rigid'; 'Not specified'."""
+    n = dict(emptyNormalization(), **(normalization or {}))
+    if n["syn"]:
+        return "SyN" + (f" ({n['synPreset']})" if n["synPreset"] else "")
+    if n["deformable"]:
+        return "B-spline"
+    if n["linear"]:
+        try:
+            return LINEAR_STEP_TITLES[linearChainSteps(n["linear"])[-1]]
+        except (ValueError, KeyError):
+            return str(n["linear"])
+    return "Not specified"
+
+
+def radiopharmaceuticalTitle(header):
+    """The tracer of a database ('FDG'), else its nuclide; a SPECT database's with 'SPECT' in front."""
+    text = str(header.get("tracer") or header.get("nuclide") or "").strip() or "Not specified"
+    return f"SPECT {text}" if header.get("modality") == SPECT else text
+
+
+# The database picker's filters (Burak 2026-12-13): a value of the column, ALL for any
+FILTER_ALL = ""
+FILTER_KEYS = (("radiopharmaceutical", "Radiopharmaceutical"), ("registration", "Registration"),
+               ("reference", "Reference region"))
+
+
+def filterChoices(summaries, key):
+    """The values of a filter column in summaries (summary() rows), sorted, each once."""
+    return sorted({str(s.get(key, "")) for s in summaries}, key=str.lower)
+
+
+def matchesFilters(summary, filters, minSubjects=0, text=""):
+    """Whether a summary() row passes the filters ({key: value or FILTER_ALL}), the least subject count and the name
+    text (case ignored)."""
+    for key, value in (filters or {}).items():
+        if value not in (FILTER_ALL, None) and str(summary.get(key, "")) != str(value):
+            return False
+    try:
+        if int(summary.get("subjects") or 0) < int(minSubjects or 0):
+            return False
+    except (TypeError, ValueError):
+        return False
+    text = str(text or "").strip().lower()
+    return not text or text in str(summary.get("name", "")).lower()
 
 
 class _TemplateTitles(dict):
@@ -542,12 +840,28 @@ def normalizationDifferences(expected, used):
             continue
         if key == "template" and (expected["method"] or used["method"]) not in ("", NORM_PET):
             continue
+        if key == "syn" and not want and not got:
+            continue                                    # not run either way
+        if key == "gridMm" and not expected["deformable"]:
+            continue                                    # no B-spline: its grid does not matter
+        if key in ("synPreset", "synSpacingMm") and not expected["syn"]:
+            continue
+        if key in NORM_DETAIL_KEYS:
+            if got in ("", None) or want == got:
+                continue                                # not known (older images) or the same
+            unit = " mm" if key.endswith("Mm") else ""
+            name = {"spacingMm": "final resolution", "quality": "quality", "gridMm": "B-spline grid",
+                    "synPreset": "SyN strength", "synSpacingMm": "SyN resolution"}[key]
+            out.append(f"{name} {got:g}{unit} (database: {want:g}{unit})" if unit else
+                       f"{name} {got} (database: {want})")
+            continue
         if want != got:
             if key in titles:
                 text = (f"{key} {titles[key].get(got, got) if got not in ('', None) else 'not known'} (database: "
                         f"{titles[key].get(want, want)})")
             else:
-                text = (f"{'deformable stage' if key == 'deformable' else 'skull-stripped template'} "
+                label = {"deformable": "deformable stage", "syn": "SyN stage"}.get(key, "skull-stripped template")
+                text = (f"{label} "
                         f"{'not known' if got is None else _yesNo(got, 'on', 'off')} (database: "
                         f"{_yesNo(want, 'on', 'off')})")
             out.append(text)
@@ -587,6 +901,8 @@ def newHeader(name, mode=STATIC, kind=USER_DEFINED, **fields):
         "normalization": emptyNormalization(),
         "ageStratified": False,
         "ageGroups": [],
+        "ageRegression": False,     # a voxel-wise linear regression on age computed with the mean / SD maps
+        "ageModel": AGE_MODEL_NONE,   # the default age model of the comparison: none / groups / regression
         "scanner": "",
         "description": "",
         "statistics": {"computed": None, "stale": False, "groups": {}},
@@ -663,6 +979,10 @@ def validateHeader(header):
         errors.append("Unknown normalization method")
     if header.get("ageStratified"):
         errors.extend(validateAgeGroups(header.get("ageGroups")))
+    if header.get("ageModel") not in (None, "") and header.get("ageModel") not in dict(AGE_MODELS):
+        errors.append("Unknown default age model")
+    if dynamic and header.get("ageRegression"):
+        errors.append("The age regression is for static databases")
     return errors
 
 
@@ -677,6 +997,8 @@ def readHeader(folder):
         raise ValueError(f"{headerPath(folder)} is not a database header")
     header["growInto"] = growInto(header)
     header.pop("growIntoWhiteMatter", None)
+    if "ageModel" not in header:        # made before the age models: the age groups when stratified
+        header["ageModel"] = AGE_MODEL_GROUPS if header.get("ageStratified") else AGE_MODEL_NONE
     defaults = newHeader(header.get("name", ""), header.get("mode", STATIC), header.get("kind", USER_DEFINED))
     for key, value in defaults.items():
         header.setdefault(key, value)
@@ -985,6 +1307,13 @@ def removeSubjects(folder, subjectIds):
 BACKUP_DIR = ".backup"       # a subject's folder kept while it is added again (restoreSubjectFolder)
 
 
+def outdatedSubjects(folder, plan):
+    """IDs of the subjects with a stored native image whose recorded normalization (subjects.csv) is not the one plan
+    gives (normalizationText): those a "Normalize again" that stopped half way still has to do (Burak 2026-12-10)."""
+    wanted = normalizationText(plan)
+    return [s["id"] for s in readSubjects(folder) if nativePath(folder, s) and (s.get("normalization") or "") != wanted]
+
+
 def backupSubjectFolder(folder, subjectId):
     """Before a subject is added (again): a copy of its folder (folder/.backup/<id>), so that a failure half way can
     put it back (restoreSubjectFolder). Returns {"existed": bool, "backup": path or None}."""
@@ -997,6 +1326,68 @@ def backupSubjectFolder(folder, subjectId):
         shutil.copytree(own, backup)
         state["backup"] = backup
     return state
+
+
+# A file written again (a subject's maps): Slicer deletes the old file and renames its new one over it. When another
+# program holds the old file (an antivirus scan, the search indexer, a sync or backup tool) that left Slicer frozen
+# (Burak 2026-12-10, sub-00002286). The old file is moved aside here first, retried while it is held, so Slicer only
+# ever writes a new name; held too long: an error for that subject instead of a freeze.
+LOCK_WAIT_SECONDS = 30.0
+LOCK_RETRY_SECONDS = 0.5
+ASIDE_SUFFIX = ".old"
+
+
+def _whileHeld(action, path, seconds=LOCK_WAIT_SECONDS):
+    """action() retried while Windows says the file is in use (PermissionError), at most seconds."""
+    deadline = time.time() + float(seconds)
+    while True:
+        try:
+            return action()
+        except PermissionError as error:
+            if time.time() >= deadline:
+                raise RuntimeError(f"{path} is held by another program (antivirus scan, search indexer, sync or "
+                                   f"backup tool?) for more than {seconds:g} s: {error}") from error
+            time.sleep(LOCK_RETRY_SECONDS)
+
+
+def setAside(path, seconds=LOCK_WAIT_SECONDS):
+    """Before a file is written again: the old one renamed to <path>.old (see LOCK_WAIT_SECONDS). Returns that path,
+    or None when there was no file."""
+    if not os.path.isfile(path):
+        return None
+    aside = path + ASIDE_SUFFIX
+    if os.path.exists(aside):
+        _whileHeld(lambda: os.remove(aside), aside, seconds)
+    _whileHeld(lambda: os.replace(path, aside), path, seconds)
+    return aside
+
+
+def putBack(aside, path, seconds=LOCK_WAIT_SECONDS):
+    """After a failed write: the file set aside (setAside) back in its place."""
+    if not aside or not os.path.isfile(aside):
+        return
+    if os.path.exists(path):
+        _whileHeld(lambda: os.remove(path), path, seconds)
+    _whileHeld(lambda: os.replace(aside, path), aside, seconds)
+
+
+def dropAside(aside, seconds=5.0):
+    """After a good write: the old file set aside removed (a leftover .old does no harm)."""
+    if aside and os.path.isfile(aside):
+        try:
+            _whileHeld(lambda: os.remove(aside), aside, seconds)
+        except RuntimeError:
+            pass
+
+
+def removeTempWrites(directory):
+    """Slicer's TempWrite<name> folders left in a directory by a write that did not finish."""
+    if not os.path.isdir(directory):
+        return
+    for name in os.listdir(directory):
+        path = os.path.join(directory, name)
+        if name.startswith("TempWrite") and os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def restoreSubjectFolder(folder, subjectId, state):
@@ -1147,12 +1538,12 @@ def createDatabase(root, header):
 # Settings that can be edited after a database is made; those of a predefined database's maps stay as they are
 EDITABLE_KEYS = ("name", "modality", "nuclide", "tracer", "acquisition", "referenceRegion",
                  "referenceStructure", "referenceErosionMm", "smoothingFwhmMm", "mapType", "regionAtlas", "regionGrowMm", "growInto",
-                 "normalization", "ageStratified", "ageGroups", "scanner", "description", "kinetics",
-                 "seriesSmoothingFwhmMm")
+                 "normalization", "ageStratified", "ageGroups", "ageRegression", "ageModel", "scanner", "description",
+                 "kinetics", "seriesSmoothingFwhmMm")
 PREDEFINED_FIXED_KEYS = ("referenceRegion", "referenceStructure", "referenceErosionMm", "smoothingFwhmMm", "mapType", "ageStratified",
-                         "ageGroups")
+                         "ageGroups", "ageRegression")
 STATISTICS_KEYS = ("referenceRegion", "referenceStructure", "referenceErosionMm", "smoothingFwhmMm", "ageStratified", "ageGroups",
-                   "kinetics")
+                   "ageRegression", "kinetics")
 # of a user defined database: the regional statistics and the 3D-SSP projections (made with the mean / SD maps) are
 # those of its regions and map type
 REGION_STATISTICS_KEYS = ("regionAtlas", "regionGrowMm", "growInto", "mapType")
@@ -1189,6 +1580,8 @@ def editedHeader(old, new, subjects=0):
     header["name"] = str(header.get("name", "")).strip()
     if not header["ageStratified"]:
         header["ageGroups"] = []
+    if header.get("ageModel") not in ageModels(header):
+        header["ageModel"] = AGE_MODEL_NONE
     if header.get("mode") == DYNAMIC:
         header["kinetics"] = kinetics(header)
         if header["mapType"] != header["kinetics"]["primaryMap"]:
@@ -1239,7 +1632,8 @@ def deleteDatabase(folder, root):
 
 def summary(folder, header):
     """Table row of a database: {"name", "kind", "modality", "mode", "model", "nuclide", "tracer", "subjects",
-    "reference", "ageGroups", "created", "statistics", "version"}."""
+    "reference", "radiopharmaceutical", "registration", "segmentation", "ageGroups", "ageModel", "created", "statistics",
+    "version"}."""
     stats = header.get("statistics") or {}
     if header.get("kind") == PREDEFINED:
         state = "Predefined maps"
@@ -1261,7 +1655,11 @@ def summary(folder, header):
         "tracer": header.get("tracer", ""),
         "subjects": subjectCount(folder, header),
         "reference": referenceTitle(header),
+        "radiopharmaceutical": radiopharmaceuticalTitle(header),
+        "registration": registrationTitle(header.get("normalization")),
+        "segmentation": regionAtlasTitle(header.get("regionAtlas") or DEFAULT_REGION_ATLAS),
         "ageGroups": ", ".join(ageGroupText(g) for g in groups) if header.get("ageStratified") and groups else "No",
+        "ageModel": ageModelText(header),
         "created": str(header.get("created", ""))[:10],
         "statistics": state,
     }
@@ -1449,8 +1847,13 @@ def mapHeader(header, mapName, regionValues=REGION_TAC_FIT):
 
 def statisticsGroups(header, subjects):
     """{key: {"name", "ids"}} of the mean / SD maps to make: the master (all subjects) and, when age stratified, each
-    age group (subjects without an age go into the master only)."""
+    age group (subjects without an age go into the master only); when the age regression is on (static databases),
+    AGE_REGRESSION {"name", "ids" (the subjects with an age), "ages" {id: age}}."""
     groups = {MASTER: {"name": MASTER_TITLE, "ids": [s["id"] for s in subjects]}}
+    if header.get("ageRegression") and not isDynamic(header):
+        ages = {s["id"]: subjectAge(s.get("age")) for s in subjects}
+        ages = {k: v for k, v in ages.items() if v is not None}
+        groups[AGE_REGRESSION] = {"name": AGE_REGRESSION_TITLE, "ids": list(ages), "ages": ages}
     if header.get("ageStratified"):
         for group in header.get("ageGroups") or []:
             groups[groupKey(group["name"])] = {"name": group["name"], "ids": []}
@@ -1490,6 +1893,16 @@ def smoothMap(array, fwhmMm, spacing):
     return ndimage.gaussian_filter(array, gaussianSigmas(fwhmMm, spacing), mode="constant").astype(np.float32)
 
 
+def groupAccumulator(group):
+    """The running statistics of a statisticsGroups entry: a regression on age for the age regression group."""
+    return RunningRegression(group["ages"]) if "ages" in group else RunningStatistics()
+
+
+def groupMinimum(group):
+    """The subjects a statisticsGroups entry needs for its maps."""
+    return AGE_REGRESSION_MINIMUM if "ages" in group else 2
+
+
 class RunningStatistics:
     """Mean and SD (n - 1) of maps added one at a time, without keeping them all in memory."""
 
@@ -1498,7 +1911,7 @@ class RunningStatistics:
         self.total = None
         self.squares = None
 
-    def add(self, array):
+    def add(self, array, subjectId=None):
         array = np.asarray(array, dtype=np.float64)
         if self.total is None:
             self.total, self.squares = np.zeros_like(array), np.zeros_like(array)
@@ -1597,9 +2010,15 @@ def pipelineRows(folder, header):
     rows.append(("Normalization target (pass 0)", templateTitle(target)))
     frozen = header.get("normalizationTemplate") or {}
     if frozen.get("file"):
-        how = ("iterative build, " + f"{frozen.get('passes')} passes, "
-               + ("converged" if frozen.get("converged") else "not converged")
-               if frozen.get("built") == "iterative" else "mean map used as template")
+        built = frozen.get("built")
+        if built in ("iterative", "coregistered"):
+            how = (("iterative build" if built == "iterative" else "maps coregistered to their mean")
+                   + f", {frozen.get('passes')} passes, "
+                   + ("converged" if frozen.get("converged") else "not converged"))
+        elif built == "currentMean":
+            how = "mean of the subjects' maps as they were (no registration)"
+        else:
+            how = "mean map used as template"
         rows.append(("Normalization template", f"{frozen['file']} (n = {frozen.get('n')}, {how}, last pass "
                                                f"{frozen.get('iteration', 1)}, {str(frozen.get('made', ''))[:16]})"))
         for contrast, entry in (frozen.get("anatomy") or {}).items():
@@ -1696,6 +2115,9 @@ def databaseVolumes(folder, header):
                 out[databaseTemplateKey(contrast)] = path
                 break
     return out
+
+
+GROUP_FILE_KEYS = ("mean", "sd", "slope", "r2")     # the maps of a statistics group (slope, r2: age regression)
 
 
 def statsFileName(key, which, extension=".nii.gz"):
@@ -1828,10 +2250,12 @@ def exportCheck(folder, header=None):
                       f"type is now {header.get('mapType')}: {again}.")
     fwhm = headerNumber(header.get("smoothingFwhmMm"))
     for key, group in stats["groups"].items():
-        for which in ("mean", "sd"):
+        for which in ("mean", "sd") + (regressionFileKeys() if key == AGE_REGRESSION else ()):
             relative = group.get(which)
             if not relative or not os.path.isfile(os.path.join(folder, relative)):
                 errors.append(f"The {which} map of '{group.get('name') or key}' is missing: {again}.")
+    if header.get("ageRegression") and AGE_REGRESSION not in stats["groups"]:
+        warnings.append("The age regression is on but has no maps (fewer than 3 subjects with an age).")
     # every map on the grid of the master mean (the Review compares them voxel by voxel)
     masterMean = (stats["groups"].get(MASTER) or {}).get("mean")
     grid = imageShape(os.path.join(folder, masterMean)) if masterMean else None
@@ -1992,9 +2416,9 @@ def exportPredefined(folder, zipPath):
     if stats.get("anatomy"):
         exported["statistics"]["anatomy"] = means
     for group in stats["groups"].values():
-        files.extend(group.get(w) for w in ("mean", "sd") if group.get(w))
+        files.extend(group.get(w) for w in GROUP_FILE_KEYS if group.get(w))
     # the regional statistics, the 3D-SSP projections (Review) and the regions themselves, when made
-    for key in ("regions", "ssp", "regionsSegmentation"):
+    for key in ("regions", "ssp", "regionsSegmentation", "regressionTable"):
         if stats.get(key):
             if os.path.isfile(os.path.join(folder, stats[key])):
                 files.append(stats[key])
@@ -2026,8 +2450,8 @@ def packageFiles(header):
     stats = header.get("statistics") or {}
     files = [header.get("referenceMask"), (header.get("normalizationTemplate") or {}).get("file")]
     for group in (stats.get("groups") or {}).values():
-        files.extend(group.get(w) for w in ("mean", "sd"))
-    files.extend(stats.get(k) for k in ("regions", "ssp", "regionsSegmentation"))
+        files.extend(group.get(w) for w in GROUP_FILE_KEYS)
+    files.extend(stats.get(k) for k in ("regions", "ssp", "regionsSegmentation", "regressionTable"))
     files.extend((e or {}).get("mean") for e in (stats.get("anatomy") or {}).values())
     files.extend((e or {}).get("file") for e in ((header.get("normalizationTemplate") or {}).get("anatomy")
                                                  or {}).values())

@@ -42,8 +42,10 @@ from DICOMGatedDynamicPETLib import resampling  # noqa: E402
 from DICOMGatedDynamicPETLib.hardendialog import hardenDialog  # noqa: E402
 from NeuroPETLib import credits, neuro, normaldb  # noqa: E402
 from NeuroPETLib import staticneuro as sn  # noqa: E402
+from DICOMGatedDynamicPETLib import synreg  # noqa: E402  (the SyN step runs in PET4D's iterative engine)
 from NeuroPETLib.banner import MergenBanner  # noqa: E402
 from NeuroWorkflowLib import scenestate  # noqa: E402
+from NeuroWorkflowLib.steplist import STEP_ROW_SPACING, fitStepRows  # noqa: E402
 
 PREFIX = "DynamicPET."
 REG_PREFIX = "DynamicPET.Registration."
@@ -51,6 +53,9 @@ MC_PREFIX = "DynamicPET.MotionCorrection."
 NEURO_PREFIX = "DynamicPET.Neuro."
 ATLAS_FILE_ATTRIBUTE = NEURO_PREFIX + "AtlasFile"
 ATLAS_STAMP_ATTRIBUTE = NEURO_PREFIX + "AtlasFileStamp"      # neuro.fileStamp of the file when it was loaded
+# the normalization's volume change (normalizationVolumeChange, JSON) on the normalized series / images: saved with the
+# scene, for the validation report (Burak 2026-12-11)
+VOLUME_CHANGE_ATTRIBUTE = NEURO_PREFIX + "NormalizationVolumeChange"
 NORMALIZED_SUFFIX = " MNI"
 REGIONS_NAME = "CerebrA regions"
 REFERENCE_SUFFIX = " (reference)"
@@ -116,7 +121,8 @@ NORMALIZATION_ENGINE = reg.ENGINE_ITERATIVE
 NORMALIZATION_ITERATIVE_LINEAR = "Affine"
 NORMALIZATION_ITERATIVE_DEFORMABLE = False
 NORMALIZATION_ITERATIVE_SPACING_MM = 2.0   # (user 2026-11-27; was 1 mm)
-NORMALIZATION_ITERATIVE_QUALITY = "Thorough"
+# Standard by default (Burak 2026-12-10; was Thorough): the same result as Thorough on his test patients, ~3x faster
+NORMALIZATION_ITERATIVE_QUALITY = "Standard"
 NORMALIZATION_ITERATIVE_GRID_MM = 30.0     # iterative engine: last control-point spacing (brain to template)
 # The deformable passes on by default in the Dynamic Neuro module (user 2026-11-25): an affine is one transform for
 # the whole brain, so in an atrophic brain (large ventricles) the caudate slid into the ventricles. The pass is kept
@@ -149,6 +155,89 @@ NORMALIZATION_FOLD_GUARD = True     # "Prevent folding" at start (bounded contro
 # limit for one B-spline not to fold; the scaled runs (40/20/10 mm) add up, so a lower bound keeps the sum smooth
 # (user 2026-11-27: 0.4 folded and was dropped, no bound bent the whole brain)
 NORMALIZATION_DEFORMABLE_MAX_SHIFT = 0.25
+# SyN (ANTs, diffeomorphic) as a step after the linear stage and the optional B-spline (Burak 2026-12-10; on by
+# default, the default steps are Rigid + Affine + SyN). It runs with ANTsPy (pip antspyx, asked to be installed on
+# first use) on the template's grid at NORMALIZATION_SYN_SPACING_MM; synreg.PRESETS holds its strengths.
+NORMALIZATION_SYN = True
+# Gentle by default (Burak 2026-12-13): keeps focal defects, best agreement with CortexID in the pilot; a picked
+# database's own SyN strength replaces it (database.NormalizationDatabaseMixin._applyNormalizationSettings)
+NORMALIZATION_SYN_PRESET = "Gentle"
+NORMALIZATION_SYN_SPACING_MM = 2.0
+# The iterative engine's steps as the page lists them, in their only possible order (Burak 2026-12-10): Rigid first
+# (always), then Rigid + scale, Rigid + scale + skew, Affine, B-spline, SyN, each optional. The default list Rigid +
+# Affine is the affine stage of before. The linear ones are normaldb.LINEAR_STEPS (a chain kept as
+# normaldb.linearChainKey in the settings and in a database's "linear").
+STEP_RIGID, STEP_SCALE, STEP_SCALE_SKEW, STEP_AFFINE = normaldb.LINEAR_STEPS
+STEP_BSPLINE, STEP_SYN = "BSpline", "SyN"
+ITERATIVE_STEP_ORDER = (STEP_RIGID, STEP_SCALE, STEP_SCALE_SKEW, STEP_AFFINE, STEP_BSPLINE, STEP_SYN)
+ITERATIVE_STEP_TITLES = dict(normaldb.LINEAR_STEP_TITLES, **{STEP_BSPLINE: "B-spline (iterative)",
+                                                              STEP_SYN: "SyN (ANTs)"})
+# the iterative engine's (PET4D sitkreg) kinds of the linear steps
+SITK_LINEAR_KINDS = {STEP_RIGID: "rigid", STEP_SCALE: "scale", STEP_SCALE_SKEW: "scaleSkew", STEP_AFFINE: "affine"}
+
+
+def installedConstraints():
+    """pip constraint lines of every package installed in Slicer's Python (PET4D's DynamicPETRegistration)."""
+    from DynamicPETRegistration import installedConstraints as pet4dConstraints
+    return pet4dConstraints()
+
+
+def ensureAnts():
+    """True when ANTsPy can be imported; else asks to install it, Slicer's own packages kept as they are (PET4D's
+    DynamicPETRegistration.ensureAnts, Burak 2026-12-10)."""
+    from DynamicPETRegistration import ensureAnts as pet4dEnsureAnts
+    return pet4dEnsureAnts()
+
+
+def iterativeStepList(linear, deformable, syn):
+    """The page's step list of the iterative settings (linear: a normaldb linear chain key such as 'Affine' or
+    'Rigid+Scale+Affine'; B-spline on; SyN on)."""
+    return (normaldb.linearChainSteps(linear) + ([STEP_BSPLINE] if deformable else [])
+            + ([STEP_SYN] if syn else []))
+
+
+def iterativeFromStepList(steps):
+    """(linear chain key, deformable, syn) of a step list."""
+    steps = list(steps or [])
+    return (normaldb.linearChainKey([s for s in steps if s in normaldb.LINEAR_STEPS]), STEP_BSPLINE in steps,
+            STEP_SYN in steps)
+
+
+def linearStepNames(chain):
+    """Shown names of the linear steps of a chain key (the result's steps)."""
+    return [ITERATIVE_STEP_TITLES[s] + reg.ITERATIVE_SUFFIX for s in normaldb.linearChainSteps(chain)]
+
+
+def applyNormDetails(settings, norm):
+    """A database's (or batch plan's) iterative details on registration settings, where given: final resolution,
+    quality, B-spline grid, SyN strength and resolution (normaldb.NORM_DETAIL_KEYS)."""
+    norm = norm or {}
+    if norm.get("spacingMm"):
+        settings["iterativeSpacingMm"] = float(norm["spacingMm"])
+    if norm.get("quality"):
+        settings["iterativeQuality"] = norm["quality"]
+    if norm.get("gridMm"):
+        settings["iterativeGridMm"] = float(norm["gridMm"])
+    if norm.get("synPreset"):
+        settings["synPreset"] = norm["synPreset"]
+    if norm.get("synSpacingMm"):
+        settings["synSpacingMm"] = float(norm["synSpacingMm"])
+    return settings
+
+
+def iterativeChainSettings(linear, deformable, syn):
+    """The registration settings of an iterative chain: linear (chain key), B-spline, SyN."""
+    chain = normaldb.linearChainSteps(linear)
+    names = linearStepNames(linear) + ([reg.DEFORMABLE_STEP + reg.ITERATIVE_SUFFIX] if deformable else [])
+    return {"engine": reg.ENGINE_ITERATIVE, "iterativeLinear": "Affine" if STEP_AFFINE in chain else "Rigid",
+            "iterativeLinearStages": [SITK_LINEAR_KINDS[s] for s in chain], "iterativeLinearChain":
+            normaldb.linearChainKey(chain), "iterativeDeformable": bool(deformable), "syn": bool(syn),
+            "steps": withSynStep(names, bool(syn))}
+
+
+def withSynStep(steps, syn):
+    """The result's step names (reg.iterativeSteps) with the SyN step added when it runs."""
+    return list(steps) + ([synreg.STEP_NAME] if syn else [])
 # While a normalization runs (user 2026-11-26: the B-spline passes took the CPU to 100 % and the PC could not be used):
 # SimpleITK / ITK use all cores but this many, and on Windows Slicer runs at below-normal priority (other programs
 # first; Slicer still gets the idle cores). See gentleCpu().
@@ -185,6 +274,34 @@ TOOLBAR_OBJECT_NAME = "DynamicNeuroPETWorkflowToolbar"
 ICON_PATH = os.path.join(_MODULE_DIR, "Resources", "Icons", "DynamicNeuroPET.png")
 STATE_DONE, STATE_READY, STATE_WAITING = "done", "ready", "waiting"
 STATE_COLORS = {STATE_DONE: "#2e9e5b", STATE_READY: "#2f7ed8", STATE_WAITING: "#8f969c"}
+
+def normalizationVolumeChange(linear, syn=None):
+    """How much the normalization scales the patient's tissue (Burak 2026-12-11, for the validation report): affine
+    (registration.affineVolumeChange of the PET-to-template matrix: det > 1 enlarged, the scales along the principal
+    axes), syn (synreg.volumeChangeStats of the SyN part over the template's brain: 1st..99th percentile, log SD,
+    share beyond x1.25, folded share; None without SyN) and total (affine x SyN, the same statistics)."""
+    affine = reg.affineVolumeChange(linear)
+    syn = dict(syn) if syn else None
+    return {"convention": "patient volume change, native to template (>1 enlarged, <1 shrunk)", "affine": affine,
+            "syn": syn, "total": synreg.scaledStats(syn, affine["det"]) if syn else None}
+
+
+def volumeChangeText(info):
+    """One line of normalizationVolumeChange for the page and the notes."""
+    if not info:
+        return ""
+    affine = info["affine"]
+    text = (f"Volume change (native to template): affine {affine['det']:.2f} (axes "
+            + " / ".join(f"{v:.2f}" for v in affine["scales"]) + ")")
+    syn = info.get("syn")
+    if syn:
+        total = info["total"]
+        text += (f"; SyN over the brain {syn['p1']:.2f} to {syn['p99']:.2f} (1st to 99th percentile, median "
+                 f"{syn['median']:.2f}), {syn['strongPercent']:.1f} % beyond x1.25"
+                 + (f", {syn['foldPercent']:.2f} % folded" if syn.get("foldPercent") else "")
+                 + f"; whole {total['p1']:.2f} to {total['p99']:.2f}")
+    return text + "."
+
 
 @contextlib.contextmanager
 def gentleCpu(freeCores=NORMALIZATION_FREE_CORES):
@@ -617,8 +734,12 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
         settings["iterativeFoldGuard"] = NORMALIZATION_FOLD_GUARD
         settings["iterativeDeformableMaxShift"] = NORMALIZATION_DEFORMABLE_MAX_SHIFT
         settings["engine"] = NORMALIZATION_ENGINE
+        settings["syn"] = NORMALIZATION_SYN
+        settings["synPreset"] = NORMALIZATION_SYN_PRESET
+        settings["synSpacingMm"] = NORMALIZATION_SYN_SPACING_MM
         if NORMALIZATION_ENGINE == reg.ENGINE_ITERATIVE:
-            settings["steps"] = reg.iterativeSteps(NORMALIZATION_ITERATIVE_LINEAR, NORMALIZATION_ITERATIVE_DEFORMABLE)
+            settings.update(iterativeChainSettings(NORMALIZATION_ITERATIVE_LINEAR, NORMALIZATION_ITERATIVE_DEFORMABLE,
+                                                   NORMALIZATION_SYN))
         return settings
 
     def normalize(self, sequence, template, method=METHOD_PET, anatomy=None, settings=None, mask=None,
@@ -631,6 +752,7 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
         from DynamicPETRegistration import DynamicPETRegistrationLogic
         settings = dict(settings or self.defaultSettings(method))
         ctBrain = None
+        result = None
         if method == METHOD_ANATOMY:
             if anatomy is None:
                 raise ValueError("Pick the CT/MR in step 1 to normalize it.")
@@ -665,9 +787,25 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
             fixed = self.brainOnly(template, mask) if mask is not None else template
         try:
             registered = ctBrain if ctBrain is not None else moving
+            # SyN runs after the iterative engine's stages; a CT to the CT template keeps the linear part only
+            syn = bool(settings.get("syn")) and settings.get("engine") == reg.ENGINE_ITERATIVE \
+                and not (ctTemplate is not None and isCt)
+            if syn and not synreg.antsAvailable():
+                raise ValueError("The SyN step needs ANTsPy (pip package antspyx), which is not installed.")
+            # PET4D's iterative engine runs the SyN step after the linear stages and the B-spline (one field) and
+            # names the linear stages run (rigid, scale, ...)
+            settings["syn"] = syn
+            if syn:
+                settings["synPreset"] = settings.get("synPreset") or NORMALIZATION_SYN_PRESET
+                settings["synSpacingMm"] = float(settings.get("synSpacingMm") or NORMALIZATION_SYN_SPACING_MM)
             with gentleCpu():
                 result = DynamicPETRegistrationLogic().register(fixed, registered, settings, progress,
                                                                 onIteration=onIteration)
+        except Exception:
+            if result is not None and result.get("bspline") is not None \
+                    and slicer.mrmlScene.IsNodePresent(result["bspline"]):
+                slicer.mrmlScene.RemoveNode(result["bspline"])
+            raise
         finally:
             for helper in (fixed if fixed not in (template, ctTemplate) else None, ctBrain):
                 if helper is not None:
@@ -680,6 +818,7 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
             result["linear"] = np.asarray(ctCorrection, dtype=float) @ np.asarray(result["linear"], dtype=float)
         if ctTemplate is not None and isCt:
             logging.info(f"Neuro: the CT '{anatomy.GetName()}' registered to the CT template '{ctTemplate.GetName()}'")
+        result["volumeChange"] = normalizationVolumeChange(result["linear"], result.get("synVolumeChange"))
         result["moving"] = moving
         result["masked"] = mask is not None
         result["ctBrain"] = ctBrain is not None
@@ -702,9 +841,8 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
                 logging.warning(f"Neuro: could not read {cachePath}, registering again")
         from DynamicPETRegistration import DynamicPETRegistrationLogic
         settings = self.defaultSettings(METHOD_PET)
-        settings.update(engine=reg.ENGINE_ITERATIVE, iterativeLinear="Affine", iterativeDeformable=False,
-                        initialization="useMomentsAlign", movingFunctional=False,
-                        steps=reg.iterativeSteps("Affine", False))
+        settings.update(iterativeChainSettings("Affine", False, False))
+        settings.update(initialization="useMomentsAlign", movingFunctional=False)
         matrix = np.asarray(DynamicPETRegistrationLogic().register(icbmGm, templateGm, settings)["linear"], dtype=float)
         if cachePath:
             try:
@@ -2400,6 +2538,8 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.normMaxShiftSpin.enabled = self.normFoldCheck.checked
         self.normFoldCheck.connect("toggled(bool)", lambda on: setattr(self.normMaxShiftSpin, "enabled", on))
         iterativeForm.addRow("Max control point shift:", self.normMaxShiftSpin)
+        # (Burak 2026-12-10) the steps as a list: Rigid, then Affine / B-spline / SyN added below it
+        self._buildNormStepList(iterativeForm)
         self.normIterative["deformable"].toolTip = (
             "One B-spline pass after the linear stage, control points at the grid below, run straight on the final "
             "resolution; kept only when it improves the match and does not fold the image")
@@ -2796,6 +2936,179 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def normEngine(self):
         return self.normEngineCombo.currentData or NORMALIZATION_ENGINE
 
+    # --- the iterative engine's step list (Burak 2026-12-10) ---------------------------------------------------
+    def _buildNormStepList(self, form):
+        """The 'Steps' rows of the iterative engine (Rigid, then Affine, B-spline, SyN in this order, each optional)
+        with Add / Remove buttons. The list drives the iterative options' hidden linear combo and deformable check and
+        a hidden SyN check (normIterative["syn"]), which normSettings and the database settings read."""
+        linearCombo, deformableCheck = self.normIterative["linear"], self.normIterative["deformable"]
+        for widget in (linearCombo, deformableCheck):
+            widget.visible = False
+            label = form.labelForField(widget)
+            if label is not None:
+                label.visible = False
+        chainCombo = qt.QComboBox()          # the linear chain (normaldb.linearChainKey), hidden
+        for key, title in normaldb.NORM_LINEAR:
+            if key and key != "ScaleSkewVersor3D":
+                chainCombo.addItem(title, key)
+        chainCombo.setCurrentIndex(max(0, chainCombo.findData(linearCombo.currentData or "Rigid")))
+        chainCombo.visible = False
+        self.normIterative["linearChain"] = chainCombo
+        synCheck = qt.QCheckBox("SyN (ANTs)")
+        synCheck.checked = NORMALIZATION_SYN
+        synCheck.visible = False
+        self.normIterative["syn"] = synCheck
+        presetCombo = qt.QComboBox()
+        for name in synreg.PRESETS:
+            presetCombo.addItem(name, name)
+        presetCombo.setCurrentIndex(max(0, presetCombo.findData(NORMALIZATION_SYN_PRESET)))
+        presetCombo.toolTip = ("How far the SyN step may bend the image: "
+                               + "; ".join(f"{name}: {note}" for name, note in synreg.PRESET_NOTES.items()))
+        form.addRow("SyN strength:", presetCombo)
+        self.normIterative["synPreset"] = presetCombo
+        synSpacingCombo = qt.QComboBox()
+        for mm, title in normaldb.NORM_SYN_SPACINGS:
+            synSpacingCombo.addItem(title, mm)
+        synSpacingCombo.setCurrentIndex(max(0, synSpacingCombo.findData(NORMALIZATION_SYN_SPACING_MM)))
+        synSpacingCombo.toolTip = ("Voxel size SyN works on (the template averaged down to it): 2 mm by default; "
+                                   "1.5 mm takes about twice as long")
+        form.addRow("SyN resolution:", synSpacingCombo)
+        self.normIterative["synSpacing"] = synSpacingCombo
+        self._normSynPresetRow = presetCombo
+
+        box = qt.QWidget()
+        boxLayout = qt.QVBoxLayout(box)
+        boxLayout.setContentsMargins(0, 0, 0, 0)
+        self._normStepRowsBox = qt.QWidget()
+        self._normStepRowsLayout = qt.QVBoxLayout(self._normStepRowsBox)
+        self._normStepRowsLayout.setContentsMargins(0, 0, 0, 0)
+        self._normStepRowsLayout.setSpacing(STEP_ROW_SPACING)
+        boxLayout.addWidget(self._normStepRowsBox)
+        buttons = qt.QHBoxLayout()
+        self.normAddStepButton = qt.QPushButton("Add step")
+        self.normAddStepButton.toolTip = ("Add the next step below the last one (Rigid + scale, Rigid + scale + "
+                                          "skew, Affine, B-spline, SyN; pick another in its list). "
+                                          "SyN (ANTs) needs the ANTsPy package; it is offered for install on first "
+                                          "use.")
+        self.normRemoveStepButton = qt.QPushButton("Remove last step")
+        buttons.addWidget(self.normAddStepButton)
+        buttons.addWidget(self.normRemoveStepButton)
+        boxLayout.addLayout(buttons)
+        form.insertRow(0, "Steps:", box)
+        self._normStepRows = []
+        self._normStepSync = False
+        self.normStepList = []
+        self.normAddStepButton.connect("clicked()", self._onAddNormStep)
+        self.normRemoveStepButton.connect("clicked()", self._onRemoveNormStep)
+        chainCombo.connect("currentIndexChanged(int)", lambda *a: self._normStepsFromWidgets())
+        deformableCheck.connect("toggled(bool)", lambda *a: self._normStepsFromWidgets())
+        synCheck.connect("toggled(bool)", lambda *a: self._normStepsFromWidgets())
+        self._normStepsFromWidgets(force=True)
+
+    def _normStepsFromWidgets(self, force=False):
+        """The step list again from the hidden widgets (e.g. after a database set them)."""
+        if self._normStepSync:
+            return
+        steps = iterativeStepList(self.normIterative["linearChain"].currentData or "Rigid",
+                                  self.normIterative["deformable"].checked, self.normIterative["syn"].checked)
+        if force or steps != self.normStepList:
+            self._setNormSteps(steps)
+
+    def _setNormSteps(self, steps):
+        """Show a step list (kept in its order, Rigid first) and put it on the hidden widgets."""
+        ordered = [STEP_RIGID]
+        for step in steps[1:] if steps and steps[0] == STEP_RIGID else steps:
+            if step in ITERATIVE_STEP_ORDER and ITERATIVE_STEP_ORDER.index(step) > ITERATIVE_STEP_ORDER.index(ordered[-1]):
+                ordered.append(step)
+        self.normStepList = ordered
+        linear, deformable, syn = iterativeFromStepList(ordered)
+        self._normStepSync = True
+        try:
+            combo = self.normIterative["linear"]
+            combo.setCurrentIndex(max(0, combo.findData("Affine" if STEP_AFFINE in ordered else "Rigid")))
+            chainCombo = self.normIterative["linearChain"]
+            chainCombo.setCurrentIndex(max(0, chainCombo.findData(linear)))
+            self.normIterative["deformable"].checked = deformable
+            self.normIterative["syn"].checked = syn
+        finally:
+            self._normStepSync = False
+        self.normIterative["grid"].enabled = deformable
+        self.normFoldCheck.enabled = deformable
+        self.normMaxShiftSpin.enabled = deformable and self.normFoldCheck.checked
+        self.normIterative["synPreset"].enabled = syn
+        self.normIterative["synSpacing"].enabled = syn
+        self._fillNormStepRows()
+        if hasattr(self, "_updateDatabaseInfo") and hasattr(self, "dbCombo"):
+            try:
+                self._updateDatabaseInfo()
+            except Exception:
+                logging.debug("Neuro: database info not updated", exc_info=True)
+
+    def setNormSteps(self, linear=None, deformable=None, syn=None):
+        """Put iterative settings on the step list (None: kept as it is), e.g. a database's."""
+        current, currentDeformable, currentSyn = iterativeFromStepList(self.normStepList)
+        try:
+            steps = iterativeStepList(current if linear in (None, "") else linear,
+                                      currentDeformable if deformable is None else deformable,
+                                      currentSyn if syn is None else syn)
+        except ValueError:
+            logging.warning(f"Neuro: linear stage '{linear}' is not offered by the iterative engine")
+            return
+        self._setNormSteps(steps)
+
+    def _fillNormStepRows(self):
+        for row in self._normStepRows:
+            row.setParent(None)
+            row.deleteLater()
+        self._normStepRows = []
+        steps = self.normStepList
+        for index, step in enumerate(steps):
+            row = qt.QWidget()
+            rowLayout = qt.QHBoxLayout(row)
+            rowLayout.setContentsMargins(0, 0, 0, 0)
+            rowLayout.addWidget(qt.QLabel(f"{index + 1}."))
+            combo = qt.QComboBox()
+            if index == 0:
+                choices = [STEP_RIGID]
+            else:
+                low = ITERATIVE_STEP_ORDER.index(steps[index - 1])
+                high = ITERATIVE_STEP_ORDER.index(steps[index + 1]) if index + 1 < len(steps) \
+                    else len(ITERATIVE_STEP_ORDER)
+                choices = [s for s in ITERATIVE_STEP_ORDER[low + 1:high]]
+            for choice in choices:
+                combo.addItem(ITERATIVE_STEP_TITLES[choice], choice)
+            combo.setCurrentIndex(max(0, combo.findData(step)))
+            combo.enabled = len(choices) > 1
+            combo.toolTip = ("Rigid: shifts and angles (always first). Affine: adds scaling and shear. B-spline: "
+                             "the iterative engine's deformable passes (grid and folding options below). SyN (ANTs): "
+                             "a diffeomorphic (fold-free) deformable step, strength below.")
+            combo.connect("currentIndexChanged(int)", lambda i, n=index, c=combo: self._onNormStepPicked(n, c))
+            rowLayout.addWidget(combo, 1)
+            self._normStepRowsLayout.addWidget(row)
+            self._normStepRows.append(row)
+        fitStepRows(self._normStepRowsBox, self._normStepRows)
+        last = steps[-1] if steps else STEP_RIGID
+        self.normAddStepButton.enabled = ITERATIVE_STEP_ORDER.index(last) < len(ITERATIVE_STEP_ORDER) - 1
+        self.normRemoveStepButton.enabled = len(steps) > 1
+
+    def _onNormStepPicked(self, index, combo):
+        step = combo.currentData
+        if not step or index >= len(self.normStepList) or self.normStepList[index] == step:
+            return
+        steps = list(self.normStepList)
+        steps[index] = step
+        qt.QTimer.singleShot(0, lambda: self._setNormSteps(steps))     # not while the combo's signal runs
+
+    def _onAddNormStep(self):
+        last = self.normStepList[-1] if self.normStepList else STEP_RIGID
+        position = ITERATIVE_STEP_ORDER.index(last)
+        if position + 1 < len(ITERATIVE_STEP_ORDER):
+            self._setNormSteps(self.normStepList + [ITERATIVE_STEP_ORDER[position + 1]])
+
+    def _onRemoveNormStep(self):
+        if len(self.normStepList) > 1:
+            self._setNormSteps(self.normStepList[:-1])
+
     def onNormEngineChanged(self, *args):
         iterative = self.normEngine() == reg.ENGINE_ITERATIVE
         self.normBrainsBox.visible = not iterative
@@ -2810,8 +3123,13 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             settings.update(iterativeSettings(self.normIterative), engine=reg.ENGINE_ITERATIVE)
             settings["iterativeFoldGuard"] = bool(self.normFoldCheck.checked)
             settings["iterativeDeformableMaxShift"] = float(self.normMaxShiftSpin.value)
-            settings["steps"] = reg.iterativeSteps(settings["iterativeLinear"], settings["iterativeDeformable"])
+            linear, deformable, syn = iterativeFromStepList(self.normStepList)
+            settings.update(iterativeChainSettings(linear, deformable, syn))
+            settings["synPreset"] = self.normIterative["synPreset"].currentData or NORMALIZATION_SYN_PRESET
+            settings["synSpacingMm"] = float(self.normIterative["synSpacing"].currentData
+                                             or NORMALIZATION_SYN_SPACING_MM)
             return settings
+        settings["syn"] = False
         steps = [c.currentData for c in self.normStepCombos if c.currentData]
         settings["engine"] = reg.ENGINE_BRAINSFIT
         settings["steps"] = reg.validateSteps(steps)
@@ -2955,6 +3273,8 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 return
         try:
             settings = self.normSettings()
+            if settings.get("syn") and not ensureAnts():
+                return
             template = self._template()
             mask = self._mask()
             ctTemplate = self._ctTemplate()
@@ -3001,6 +3321,8 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.normLabel.text = (f"'{moving.GetName()}' registered to '{template.GetName()}'"
                                + (" (stopped)" if self.normResult["stopped"] else "") + ":\n" + "\n".join(lines)
                                + ("\n" + " ".join(notes) if notes else "")
+                               + ("\n" + volumeChangeText(self.normResult.get("volumeChange"))
+                                  if self.normResult.get("volumeChange") else "")
                                + "\nCheck it in the views, correct it by hand if needed, then Harden.")
         self._updateNormButtons()
 
@@ -3176,10 +3498,16 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         description = (f"Normalized to {template.GetName()} ({steps}"
                        + (", through the CT/MR" if method == METHOD_ANATOMY else "") + ")")
         self.normManualButton.checked = False
+        # the volume change with the hand correction (the matrix the chain ends with)
+        volumeChange = normalizationVolumeChange(self.normSession.manualMatrix() @ np.asarray(
+            self.normResult["linear"], dtype=float), self.normResult.get("synVolumeChange"))
         qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
         try:
             undo, newSequence, newSummed, normalizedAnatomy = self._hardenNormalization(
                 sequence, template, choice, description, method)
+            for node in (newSequence, newSummed, normalizedAnatomy):
+                if node is not None:
+                    node.SetAttribute(VOLUME_CHANGE_ATTRIBUTE, json.dumps(volumeChange))
         except Exception as error:
             logging.exception("Neuro: could not harden the normalization")
             slicer.util.errorDisplay(f"Could not harden the normalization:\n{error}")
@@ -3196,7 +3524,7 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                   f"Saved as '{newSequence.GetName()}'"
                                   + (f" and '{newSummed.GetName()}'" if newSummed is not None else ""))
                                + (f"; CT/MR as '{normalizedAnatomy.GetName()}'" if normalizedAnatomy else "")
-                               + ". Next: load the regions.")
+                               + ".\n" + volumeChangeText(volumeChange) + "\nNext: load the regions.")
         self._showNormalized(newSequence, template)
         self._updateNormButtons()
         self.refresh()

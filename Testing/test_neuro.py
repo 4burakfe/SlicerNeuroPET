@@ -206,25 +206,29 @@ def test_groups_table_and_grouped_csv():
 
 
 def test_compatible_groups():
-    """Broad (Compatible): the GE CortexID regions, sides separate but for the cerebellum and the pons."""
+    """Broad (Compatible): the GE CortexID regions, sides separate but for the pons; the cerebellum R / L with a
+    reference-only Cerebellum Whole (2026-12-13)."""
     path = os.path.join(BUNDLED_CEREBRA, neuro.COMPATIBLE_GROUPS_CSV_NAME)
     groups = neuro.readGroups(path)
     merged = neuro.readMergedGroups(path)
-    assert merged == {"cerebellum whole", "pons"}
+    assert merged == {"pons"}
     structures = _structures(CEREBRA_NAMES + ["Pons"])
     entries, mapping, unknown = neuro.groupedTable(structures, groups, mergedGroups=merged)
     assert unknown == []
     names = [n for _, n, _ in entries]
     cortexId = ["Prefrontal Lateral", "Prefrontal Medial", "Sensorimotor", "Anterior Cingulate", "Posterior Cingulate",
                 "Isthmus Cingulate", "Precuneus", "Parietal Superior", "Parietal Inferior", "Occipital Lateral", "Primary Visual",
-                "Temporal Lateral", "Temporal Mesial", "Insula", "Basal Ganglia", "Thalamus"]
-    assert names == [f"{g} {s}" for g in cortexId for s in ("R", "L")] + ["Cerebellum Whole", "Pons"]
+                "Temporal Lateral", "Temporal Mesial", "Insula", "Basal Ganglia", "Thalamus", "Cerebellum"]
+    assert names == [f"{g} {s}" for g in cortexId for s in ("R", "L")] + ["Pons"]
     values = [v for v, _, _ in entries]
     assert len(set(values)) == len(values)
     byName = {s["name"]: s for s in structures}
-    whole = dict((n, v) for v, n, _ in entries)["Cerebellum Whole"]
+    values = dict((n, v) for v, n, _ in entries)
     for name in ("Cerebellum Gray Matter", "Cerebellum White Matter", "Vermal lobules VI-VII"):
-        assert mapping[byName[name]["right"]] == mapping[byName[name]["left"]] == whole
+        assert mapping[byName[name]["right"]] == values["Cerebellum R"]
+        assert mapping[byName[name]["left"]] == values["Cerebellum L"]
+    assert neuro.readReferenceGroups(path) == [("Cerebellum Whole", ["Cerebellum"])]
+    assert "Cerebellum Whole" in neuro.referenceRegionNames(entries, neuro.readReferenceGroups(path))
     assert byName["Pallidum"]["right"] in mapping and byName["Brainstem"]["left"] not in mapping
     assert neuro.readMergedGroups(os.path.join(BUNDLED_CEREBRA, neuro.GROUPS_CSV_NAME)) == set()
 

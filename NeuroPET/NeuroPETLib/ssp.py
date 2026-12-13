@@ -4,7 +4,7 @@
     surface     the brain surface (the union of the regions, made in Slicer with VTK): its vertices (RAS mm), outward
                 normals and triangles; for the medial views, the surfaces of the two hemispheres (the union cut at
                 the midline, x = 0 in MNI space) after it, each vertex's part in "parts" (0 brain, 1 left, 2 right)
-    projection  each vertex takes the maximum of a map along its inward normal, from the surface to DEPTH_MM (20 mm),
+    projection  each vertex takes the maximum of a map along its inward normal, from the surface to DEPTH_MM (15 mm),
                 sampled every STEP_MM with trilinear interpolation; the ray stops where it leaves the brain (the
                 union of the regions, when given): no samples beyond it
     scores      Minoshima: every normal's map (smoothed as the voxel maps) is projected, and the patient's projection
@@ -25,7 +25,7 @@ import numpy as np
 
 from . import neuroreview as nr
 
-DEPTH_MM = 20.0
+DEPTH_MM = 15.0
 STEP_MM = 1.0
 SOURCE_MINOSHIMA, SOURCE_VOXEL = "minoshima", "voxel"
 SOURCES = ((SOURCE_MINOSHIMA, "Minoshima (normals' projections)"), (SOURCE_VOXEL, "Voxel score map projected"))
@@ -35,8 +35,11 @@ MAPS = ((MAP_SCORE, "Score (z / t)"), (MAP_PATIENT, "Patient (projected values)"
 SSP_FILE = "stats/ssp.npz"
 # the surface's version in the .npz meta: 4, contoured on a coarser grid (closed, in one piece; 3 was decimated and
 # split again, its pieces' normals pointing in or out at random: a speckled surface), the hemispheres (medial
-# views) only from regions with sides; an older stored surface is not used
-SURFACE_VERSION = 4
+# views) only from regions with sides; 5 (2026-12-13), the hemispheres filled with the rest of the brain hull (the
+# unlabelled middle cingulate / isthmus of CerebrA PET and merged regions such as Cerebellum Whole were holes on
+# the medial views), cut at the midline; 6, that fill grown 2 mm (flush with the grown regions); an older
+# stored surface is not used
+SURFACE_VERSION = 6
 
 PART_BRAIN, PART_LEFT, PART_RIGHT = 0, 1, 2
 # camera of each view: (direction from the brain centre to the camera, view up), RAS; the medial views look at one
@@ -166,12 +169,16 @@ def regionSide(name):
     return side[1] if side in (" L", " R") else None
 
 
-def hemisphereMasks(masks, shape, ijkToRas=None):
+def hemisphereMasks(masks, shape, ijkToRas=None, hull=None):
     """(left, right) boolean arrays of the regions {name: mask} named with a side ("... L" / "... R"; the others
     left out; a voxel of both sides left): the hemispheres of the medial views. With ijkToRas (of the masks' grid) a
     bilateral reference region ("... (reference)", that replaces its regions of both sides) is split at the midline
-    (RAS x >= 0 right) into both. None for bilateral regions (no medial views: the brain is not cut at the
-    midline)."""
+    (RAS x >= 0 right) into both. hull (with ijkToRas): the whole brain (the regions with every CerebrA structure,
+    brainHull); its voxels in no region with a side (merged regions such as Cerebellum Whole or Pons, brain left
+    unlabelled by the region atlas such as CerebrA PET's middle cingulate and lower isthmus; this one grown
+    FILL_GROW_MM out of the hull, as the regions were) are split at the midline into both, so the medial views show
+    no holes where the regions leave the brain out. None for bilateral
+    regions (no medial views: the brain is not cut at the midline)."""
     left = np.zeros(shape, dtype=bool)
     right = np.zeros(shape, dtype=bool)
     bilateral = []
@@ -202,7 +209,46 @@ def hemisphereMasks(masks, shape, ijkToRas=None):
         x = matrix[0, 0] * i + matrix[0, 1] * j + matrix[0, 2] * k + matrix[0, 3]
         left[box] |= crop & (x < 0)
         right[box] |= crop & (x >= 0)
-    return left, right & ~left
+    right &= ~left
+    if hull is not None and ijkToRas is not None and np.shape(hull) == tuple(shape):
+        hull = np.asarray(hull, dtype=bool)
+        rest = hull & ~left & ~right
+        if rest.any():
+            # the brain no region holds (CerebrA PET's middle cingulate) grown FILL_GROW_MM out of the hull, as the
+            # regions around it were grown: flush with them on the medial views, not a dent
+            regions = np.zeros(shape, dtype=bool)
+            for mask in masks.values():
+                if isinstance(mask, nr.RegionMask):
+                    if mask.box is not None:
+                        regions[mask.box] |= mask.crop
+                else:
+                    regions |= np.asarray(mask, dtype=bool)
+            rest |= growOutside(rest & ~regions, hull, ijkToRas, FILL_GROW_MM)
+            west, east = hemispheres(shape, ijkToRas)
+            left |= rest & west
+            right |= rest & east
+    return left, right
+
+
+FILL_GROW_MM = 2.0      # the unlabelled brain filling the hemispheres grown as CerebrA PET's cingulate (2 mm)
+
+
+def growOutside(seed, blocked, ijkToRas, mm):
+    """The voxels within mm of seed (boolean (k, j, i) on the grid ijkToRas) that are not in blocked: seed grown
+    outwards only (its own voxels and blocked left out)."""
+    seed = np.asarray(seed, dtype=bool)
+    out = np.zeros(seed.shape, dtype=bool)
+    if mm <= 0 or not seed.any():
+        return out
+    from scipy import ndimage
+    spacing = np.linalg.norm(np.asarray(ijkToRas, dtype=np.float64)[:3, :3], axis=0)[::-1]      # (k, j, i) mm
+    margin = [int(np.ceil(mm / s)) + 1 for s in spacing]
+    found = np.nonzero(seed)
+    box = tuple(slice(max(0, int(a.min()) - m), min(n, int(a.max()) + m + 1))
+                for a, m, n in zip(found, margin, seed.shape))
+    distance = ndimage.distance_transform_edt(~seed[box], sampling=spacing)
+    out[box] = (distance <= mm + 1e-6) & ~seed[box] & ~np.asarray(blocked, dtype=bool)[box]
+    return out
 
 
 def combine(brain, left=None, right=None):
@@ -404,7 +450,7 @@ def signature(points, normals, depthMm, stepMm, extra=()):
 
 def write(path, surface, groups, meta):
     """The surface ({"points", "normals", "triangles"}) and the normals' vertex statistics ({group key: {"mean", "sd",
-    "n", "name"}}) in an .npz; meta (depth, step, FWHM, map type, version, ...) as JSON inside."""
+    "n", "name"} and, of the age regression, "slope" and "model"}) in an .npz; meta (depth, step, FWHM, map type, version, ...) as JSON inside."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     arrays = {"points": np.asarray(surface["points"], np.float32), "normals": np.asarray(surface["normals"], np.float32),
               "triangles": np.asarray(surface["triangles"], np.int32)}
@@ -415,6 +461,9 @@ def write(path, surface, groups, meta):
         arrays[f"mean__{key}"] = np.asarray(group["mean"], np.float32)
         arrays[f"sd__{key}"] = np.asarray(group["sd"], np.float32)
         names[key] = {"name": group.get("name") or key, "n": int(group.get("n") or 0)}
+        if group.get("slope") is not None:      # the age regression: mean = intercept at the mean age, sd = residual
+            arrays[f"slope__{key}"] = np.asarray(group["slope"], np.float32)
+            names[key]["model"] = group.get("model") or {}
     arrays["meta"] = np.frombuffer(json.dumps(dict(meta, groups=names)).encode("utf-8"), dtype=np.uint8)
     temporary = path + ".tmp.npz"
     np.savez_compressed(temporary, **arrays)
@@ -434,6 +483,8 @@ def read(path):
             for key, info in (meta.get("groups") or {}).items():
                 groups[key] = {"mean": data[f"mean__{key}"], "sd": data[f"sd__{key}"], "n": info.get("n"),
                                "name": info.get("name")}
+                if f"slope__{key}" in data.files:
+                    groups[key].update(slope=data[f"slope__{key}"], model=info.get("model") or {})
         return surface, groups, meta
     except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile, zlib.error):
         return None             # missing, cut short or damaged: made again by the caller where it can

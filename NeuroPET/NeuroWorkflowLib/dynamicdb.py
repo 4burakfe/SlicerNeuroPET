@@ -38,7 +38,8 @@ from DICOMGatedDynamicPETLib import registration as reg, resampling
 from NeuroWorkflowLib.base import (METHOD_PET, METHOD_PET_TEMPLATE, NORMALIZATION_ENGINE,
                                    NORMALIZATION_ITERATIVE_DEFORMABLE, NORMALIZATION_ITERATIVE_LINEAR,
                                    NORMALIZATION_STEPS, NORMALIZATION_WORKING_MM, PET_TEMPLATE_ATTRIBUTE,
-                                   SMOOTHING_ATTRIBUTE, ATLAS_FILE_ATTRIBUTE, _ijkToRas, _vtkMatrix)
+                                   SMOOTHING_ATTRIBUTE, ATLAS_FILE_ATTRIBUTE, _ijkToRas, _vtkMatrix,
+                                   iterativeChainSettings, applyNormDetails)
 from NeuroPETLib import (dynamicneuro as dn, neuro, neuroreview as nr, normaldb, staticneuro as sn,
                          templatebuild as tb)
 
@@ -182,9 +183,8 @@ class DynamicDatabaseLogicMixin:
         method = METHOD_PET_TEMPLATE if plan["method"] == normaldb.NORM_PET_TEMPLATE else METHOD_PET
         settings = self.defaultSettings(method)
         if plan["engine"] == reg.ENGINE_ITERATIVE:
-            settings.update(engine=reg.ENGINE_ITERATIVE, iterativeLinear=plan["linear"],
-                            iterativeDeformable=plan["deformable"],
-                            steps=reg.iterativeSteps(plan["linear"], plan["deformable"]))
+            settings.update(iterativeChainSettings(plan["linear"], plan["deformable"], plan.get("syn")))
+            applyNormDetails(settings, plan)
         else:
             steps = reg.validateSteps([plan["linear"]] + (["BSpline"] if plan["deformable"] else []))
             settings.update(engine=reg.ENGINE_BRAINSFIT, steps=steps,
@@ -419,7 +419,8 @@ class DynamicDatabaseLogicMixin:
         for node in (sequence, summed):
             if node is not None:
                 node.SetAttribute(NORMALIZATION_ATTRIBUTE, json.dumps(used))
-        tb.writeCurrent(folder, subjectId, result["linear"], template.GetName(), result.get("bspline") is not None)
+        tb.writeCurrent(folder, subjectId, result["linear"], template.GetName(),
+                        result.get("bspline") is not None, result.get("volumeChange"))
 
         # the database's regions, the region fits and the voxel maps with its kinetic settings
         if not progress("regions"):

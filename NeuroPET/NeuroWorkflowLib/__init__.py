@@ -11,6 +11,7 @@ NeuroWorkflowLib: the step-by-step workflow shared by the Neuro modules (Slicer 
     dynamicdb   a patient's parametric maps and region fits added to a dynamic normal database
     dynreport   the Dynamic Neuro reports: Modeling (model, TACs, frames, results) and Compare (PDF / DICOM)
     dyntoolbar  the Modeling step's toolbar row (report, screenshots, view settings of the Modeling layout)
+    steplist    the editable list of the normalization's registration steps (Database Manager form)
 
 Pure numpy code that can be tested without Slicer stays in NeuroPETLib.
 """
@@ -20,7 +21,7 @@ from NeuroPETLib import requireBaseExtension
 requireBaseExtension()     # PET4D (DICOMGatedDynamicPETLib) importable before any file here is imported
 
 # in reload order (a file before the files that import it)
-MODULES = ("scenestate", "base", "database", "compare", "dynamicdb", "dynreport", "dyntoolbar")
+MODULES = ("scenestate", "steplist", "base", "database", "compare", "dynamicdb", "dynreport", "dyntoolbar")
 
 
 def reloadModules():

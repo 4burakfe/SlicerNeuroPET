@@ -273,7 +273,7 @@ class ReviewMouseMixin:
                 elif not isinstance(what, str) and what[0] == "cut":
                     self._cutHover(interactor, view)
                 elif not isinstance(what, str):
-                    self._sspHover(interactor, view)
+                    self._sspHover(interactor, view, what[1])
             elif event == "RightButtonReleaseEvent":
                 if drag is not None and drag["interactor"] is interactor:
                     self._drag = None
@@ -327,8 +327,10 @@ class ReviewMouseMixin:
             widget.value = round(drag["value"], widget.decimals)
 
     def _sspVertexLabels(self):
-        """(surface, KD tree of its vertices, region label of each vertex) of the last comparison's 3D-SSP; None
-        without one."""
+        """(surface, {part: (KD tree of that part's vertices, their indices in the surface)}, region label of each
+        vertex) of the last comparison's 3D-SSP; None without one. One tree per part: on a medial view the other
+        hemisphere's medial face (a few mm away across the midline) or the whole brain's surface must not be the
+        nearest vertex (the name flipping R / L as the mouse moved)."""
         result = self.reviewResult or {}
         data = result.get("ssp")
         if not data or result.get("labels") is None:
@@ -341,16 +343,31 @@ class ReviewMouseMixin:
         labels, _ = result["labels"]
         points = np.asarray(surface["points"], dtype=np.float64)
         vertexLabels = ssp.vertexLabels(labels, _ijkToRas(result["grid"]), points, surface["normals"])
-        self._sspLabels = (surface, cKDTree(points), vertexLabels, result["labels"])
+        trees = {}
+        for part in (ssp.PART_BRAIN, ssp.PART_LEFT, ssp.PART_RIGHT):
+            index = np.flatnonzero(ssp.parts(surface) == part)
+            if len(index):
+                trees[part] = (cKDTree(points[index]), index)
+        self._sspLabels = (surface, trees, vertexLabels, result["labels"])
         return self._sspLabels[:3]
 
-    def _sspHover(self, interactor, view):
+    @staticmethod
+    def _sspPickLabel(found, ras, part=None):
+        """The region label of the vertex nearest a picked RAS point among the vertices of one part of the surface
+        (the part of the view picked in; the brain's when None or missing); 0 when none is within SSP_PICK_MM."""
+        _, trees, vertexLabels = found
+        tree = trees.get(ssp.PART_BRAIN if part is None else part) or trees.get(ssp.PART_BRAIN)
+        if tree is None:
+            return 0
+        distance, nearest = tree[0].query(np.asarray(ras, dtype=np.float64))
+        return int(vertexLabels[tree[1][nearest]]) if distance < SSP_PICK_MM else 0
+
+    def _sspHover(self, interactor, view, key=None):
         """The region under the mouse on a 3D-SSP view: its name (SUVmean, score) next to the mouse and its outline
         on the surface."""
         found = self._sspVertexLabels()
         if found is None:
             return
-        surface, tree, vertexLabels = found
         x, y = interactor.GetEventPosition()
         renderer = interactor.GetRenderWindow().GetRenderers().GetFirstRenderer()
         if renderer is None:
@@ -359,8 +376,7 @@ class ReviewMouseMixin:
         if picker is None:
             picker = self._sspPicker = vtk.vtkWorldPointPicker()
         picker.Pick(x, y, 0, renderer)
-        distance, index = tree.query(np.asarray(picker.GetPickPosition(), dtype=np.float64))
-        label = int(vertexLabels[index]) if distance < SSP_PICK_MM else 0
+        label = self._sspPickLabel(found, picker.GetPickPosition(), ssp.viewPart(key) if key else None)
         _, names = (self.reviewResult or {}).get("labels")
         if label <= 0 or label > len(names):
             self._hideHoverName()
@@ -389,9 +405,7 @@ class ReviewMouseMixin:
         if not label:
             found = self._sspVertexLabels()
             if found is not None:
-                _, tree, vertexLabels = found
-                distance, index = tree.query(ras)
-                label = int(vertexLabels[index]) if distance < SSP_PICK_MM else 0
+                label = self._sspPickLabel(found, ras)
         if label <= 0 or label > len(names):
             self._hideHoverName()
             return

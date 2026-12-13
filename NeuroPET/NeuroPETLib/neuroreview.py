@@ -105,6 +105,7 @@ SCORE_SIDES = ((SIDE_ALL, "All scores"), (SIDE_BELOW, "Below the normals only (c
 DEFAULT_THRESHOLD = -2.0
 OUTSIDE = -1.0e6                # score map voxels outside the scored mask (shown black: below the display threshold)
 REGIONS_FILE = normaldb.STATS_DIR + "/regions.json"
+REGRESSION_TABLE_FILE = normaldb.STATS_DIR + "/age_regression_regions.csv"    # the regional age regression, for papers
 # the regions the statistics were made on (a segmentation, made with the mean / SD maps): the Regions step loads them
 # as they are (the same regions for everyone, also without the atlas files); PENDING until the statistics are written
 REGIONS_SEGMENTATION_FILE = normaldb.STATS_DIR + "/regions.seg.nrrd"
@@ -215,12 +216,72 @@ def statisticsGroups(header):
     return out
 
 
+def groupTitle(key, name=None):
+    """Text of a statistics group: the master, the age regression or 'Age group <name>'."""
+    if key == normaldb.MASTER:
+        return normaldb.MASTER_TITLE
+    if key == normaldb.AGE_REGRESSION:
+        return normaldb.AGE_REGRESSION_TITLE
+    return f"Age group {name or key}"
+
+
+def regressionModel(header):
+    """{"n", "meanAge", "sxx", "ageMin", "ageMax"} of a database's computed age regression, None without one."""
+    group = (((header or {}).get("statistics") or {}).get("groups") or {}).get(normaldb.AGE_REGRESSION) or {}
+    model = group.get("model") or {}
+    return model if model.get("sxx") and group.get("slope") else None
+
+
+def regressionNote(header, age):
+    """A note on the patient's age and the database's regression ('' when nothing to say)."""
+    model = regressionModel(header)
+    if model is None:
+        return ""
+    if age is None:
+        return (f"The patient's age is not known: compared at the normals' mean age "
+                f"({float(model['meanAge']):.0f} years).")
+    low, high = model.get("ageMin"), model.get("ageMax")
+    if low is not None and high is not None and not (float(low) <= float(age) <= float(high)):
+        return (f"The patient's age ({age:g}) is outside the normals' ages ({float(low):g}-{float(high):g}): the "
+                f"age regression is extrapolated.")
+    return ""
+
+
+def adjustRegions(found, age):
+    """{region: [mean, SD, n]} for a patient's age from regions of the age regression group ([intercept, residual SD,
+    n, slope, R^2, p, mean age, Sxx]); other entries as they are."""
+    out = {}
+    for name, entry in (found or {}).items():
+        if entry is not None and len(entry) >= 8 and entry[3] is not None and entry[1] is not None:
+            shift, factor = normaldb.ageAdjustment({"n": entry[2], "meanAge": entry[6], "sxx": entry[7]}, age)
+            out[name] = [float(entry[0]) + float(entry[3]) * shift, float(entry[1]) * factor, entry[2]]
+        else:
+            out[name] = entry
+    return out
+
+
+def adjustMaps(mean, sd, slope, model, age):
+    """(mean, SD) maps (or vertex arrays) of the age regression for a patient's age (see normaldb.ageAdjustment)."""
+    shift, factor = normaldb.ageAdjustment(model, age)
+    mean = np.asarray(mean, dtype=np.float32) + np.float32(shift) * np.asarray(slope, dtype=np.float32)
+    return mean.astype(np.float32), (np.asarray(sd, dtype=np.float32) * np.float32(factor)).astype(np.float32)
+
+
 def patientGroup(header, age):
-    """(group key, why) of the maps a patient is compared with: the age group of the patient's age when the
-    database is age stratified and that group has maps, else the master."""
+    """(group key, why) of the maps a patient is compared with, by the database's default age model: the age
+    regression (when the age is known), the age group of the patient's age (when that group has maps), else the
+    master."""
     available = {key for key, _, _ in statisticsGroups(header)}
-    if not header or not header.get("ageStratified"):
-        return normaldb.MASTER, "the database has no age groups"
+    model = normaldb.ageModel(header)
+    if model == normaldb.AGE_MODEL_REGRESSION:
+        if normaldb.AGE_REGRESSION not in available:
+            return normaldb.MASTER, "the age regression has no maps: compute the mean / SD again"
+        if age is None:
+            return normaldb.MASTER, "the age is not known"
+        return normaldb.AGE_REGRESSION, f"age {age:g}"
+    if not header or model != normaldb.AGE_MODEL_GROUPS:
+        return normaldb.MASTER, ("the database has no age groups" if not (header or {}).get("ageStratified")
+                                 and not (header or {}).get("ageRegression") else "no age model by default")
     if age is None:
         return normaldb.MASTER, "the age is not known"
     name = normaldb.ageGroupOf(age, header.get("ageGroups") or [])
@@ -327,6 +388,22 @@ def regionMeans(values, masks):
     return out
 
 
+def regressionTable(statistics):
+    """CSV text of the regional age regression (for papers): region, n, intercept at the mean age, slope per decade,
+    slope % of the intercept per decade, R^2, p, residual SD, mean age. '' without one."""
+    regions = ((statistics or {}).get(normaldb.AGE_REGRESSION) or {}).get("regions") or {}
+    if not regions:
+        return ""
+    lines = ["region;n;intercept_at_mean_age;slope_per_10y;slope_percent_per_10y;r2;p;residual_sd;mean_age"]
+    for name, e in regions.items():
+        if len(e) < 8:
+            continue
+        percent = 1000.0 * e[3] / e[0] if e[0] else float("nan")
+        p = "" if e[5] is None else f"{e[5]:.4g}"
+        lines.append(f"{name};{e[2]};{e[0]:.5g};{10 * e[3]:.5g};{percent:.3g};{e[4]:.4f};{p};{e[1]:.5g};{e[6]:.2f}")
+    return "\n".join(lines) + "\n"
+
+
 def regionStatistics(subjectValues, groups):
     """{group key: {"name", "n", "regions": {region: [mean, SD, n]}}} from subjectValues {subject ID: {region:
     value}} and groups {key: {"name", "ids"}} (normaldb.statisticsGroups); groups with fewer than two subjects are
@@ -342,11 +419,20 @@ def regionStatistics(subjectValues, groups):
                 if name not in names:
                     names.append(name)
         regions = {}
+        ages = group.get("ages")
         for name in names:
+            if ages is not None:        # the age regression: [intercept, residual SD, n, slope, R^2, p, mean age, Sxx]
+                entry = normaldb.regressionValues([subjectValues[i].get(name, np.nan) for i in ids],
+                                                  [ages.get(i) for i in ids])
+                if entry is not None:
+                    regions[name] = entry
+                continue
             column = np.array([subjectValues[i].get(name, np.nan) for i in ids], dtype=np.float64)
             column = column[np.isfinite(column)]
             if column.size >= 2:
                 regions[name] = [float(column.mean()), float(column.std(ddof=1)), int(column.size)]
+        if ages is not None and len(ids) < normaldb.AGE_REGRESSION_MINIMUM:
+            continue
         out[key] = {"name": group.get("name") or key, "n": len(ids), "regions": regions}
     return out
 
