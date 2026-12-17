@@ -18,7 +18,8 @@ from NeuroWorkflowLib.base import _button
 from NeuroWorkflowLib.scenestate import unsaved
 from NeuroPETLib import neuroreview as nr, ssp
 
-from StaticNeuroPETLib.constants import (REVIEW_SSP_PATIENT_COLORMAP, SSP_CAMERA_DISTANCE, SSP_COLOR_NODE,
+from StaticNeuroPETLib.constants import (REVIEW_OWN_COLORMAPS, REVIEW_SSP_PATIENT_COLORMAP, SSP_CAMERA_DISTANCE,
+                                         SSP_COLOR_NODE,
                                          SSP_LOW_COLOR_NODE, SSP_MODEL_ATTRIBUTE, SSP_MODEL_NAME, SSP_SIDE_MARKER_X)
 
 
@@ -49,7 +50,7 @@ class ReviewSspMixin:
         self.sspPatientColorCombo = qt.QComboBox()
         for label in nr.SCORE_COLORMAPS:
             self.sspColorCombo.addItem(label)
-        for label in colormaps.LABELS:
+        for label in list(REVIEW_OWN_COLORMAPS) + list(colormaps.LABELS):     # Rainbow, Turbo first
             self.sspPatientColorCombo.addItem(label)
         self.sspPatientColorCombo.setCurrentIndex(max(0, self.sspPatientColorCombo.findText(REVIEW_SSP_PATIENT_COLORMAP)))
         form.addRow("Score colors:", self.sspColorCombo)
@@ -400,6 +401,16 @@ class ReviewSspMixin:
             found = self._sspBounds = (surface, center, radius)
         return found[1], found[2]
 
+    def _sspRotation(self):
+        """The head's turn (3 x 3, its RAS directions to the standard ones) the 3D views follow so that they show it
+        upright: FastSurfer regions in the patient's space with "3D views upright" on; None (the views as the RAS
+        axes: the template's space, or the head as it lay in the scanner)."""
+        result = self.reviewResult or {}
+        orientation = result.get("orientation")
+        if not orientation or not result.get("upright"):
+            return None
+        return np.asarray(orientation["rotation"], dtype=np.float64)
+
     def _sspCenter(self):
         bounds = self._sspBoundsOf()
         return bounds[0].copy() if bounds else np.zeros(3)
@@ -506,6 +517,7 @@ class ReviewSspMixin:
             return
         self._showSsp()
         center = self._sspCenter()
+        rotation = self._sspRotation()
         scale = None
         self._syncingCameras = True
         try:
@@ -521,7 +533,7 @@ class ReviewSspMixin:
                     viewNode.SetOrientationMarkerSize(slicer.vtkMRMLAbstractViewNode.OrientationMarkerSizeSmall)
                 if not data or not fit:
                     continue
-                direction, up = ssp.CAMERAS[key[1]]
+                direction, up = ssp.camera(key[1], rotation)
                 camera = slicer.modules.cameras.logic().GetViewActiveCameraNode(viewNode)
                 if camera is None:
                     continue
@@ -539,7 +551,7 @@ class ReviewSspMixin:
                 if camera is None:
                     continue
                 if scale:
-                    direction, _ = ssp.CAMERAS[key[1]]
+                    direction, _ = ssp.camera(key[1], rotation)
                     camera.SetFocalPoint(*center)
                     camera.SetPosition(*(center + SSP_CAMERA_DISTANCE * np.asarray(direction)))
                     camera.SetParallelScale(scale)

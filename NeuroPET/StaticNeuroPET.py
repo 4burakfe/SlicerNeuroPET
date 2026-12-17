@@ -22,6 +22,10 @@ Receptor PET module (same normalization and regions) and the Neuro PET normal da
                             map, 3D-SSP views, region table with SUVmean and regional scores; fusion with the CT /
                             MR / template); adding the patient to a user defined database (SUV and SUVR maps on the
                             database grid, a row in subjects.csv)
+
+The Data page's "Regions" picks the atlas path above or FastSurfer: the patient's T1 segmented in the Regions step
+(DeepNeuroSeg extension, FastSurferVINN), the image registered to the T1 and not normalized, the review in the
+patient's space (regional values and volumes; no comparison with a database yet).
 """
 
 import os
@@ -75,6 +79,8 @@ from StaticNeuroPETLib.review_peel import ReviewPeelMixin
 from StaticNeuroPETLib.review_layout import ReviewLayoutMixin, registerReviewLayouts
 from StaticNeuroPETLib.review_mouse import ReviewMouseMixin
 from StaticNeuroPETLib.report import ReportMixin
+from NeuroWorkflowLib.brainreg import BrainRegistrationMixin
+from NeuroWorkflowLib.mrivolume import MriVolumeMixin
 from StaticNeuroPETLib.constants import BATCH_PET_FALLBACK, BATCH_SKIP  # noqa: F401 (NeuroPETDatabaseManager)
 
 
@@ -92,7 +98,10 @@ class StaticNeuroPET(ScriptedLoadableModule):
             "152 2009c space (PET/SPECT to the T1 template, CT/MR to the MR template, or PET/SPECT to the mean map of "
             "a normal database; the normal database is picked here and gives its normalization settings), <b>4. "
             "Regions</b> (the CerebrA regions as in the database) and <b>5. Review</b> (and adding the patient to a "
-            "user defined database). The extension brings the MNI 2009c space and the CerebrA segmentations; more "
+            "user defined database). With <b>Regions: FastSurfer</b> (Data step; needs the patient's T1 MR and the "
+            "DeepNeuroSeg extension) the image is registered to the T1 and not normalized; the regions are segmented "
+            "from the T1 in step 4 and the review gives the regional values and volumes in the patient's space. The "
+            "extension brings the MNI 2009c space and the CerebrA segmentations; more "
             "go in your atlas folder (~/NeuroPET/Atlas, 'Open atlas folder' in step 3).")
         parent.acknowledgementText = (
             "Part of Mergen (Neuro PET/SPECT Analysis), built on the PET4D (DICOM Gated / Dynamic PET) extension. "
@@ -139,6 +148,8 @@ class StaticNeuroPETWidget(ToolbarMixin,
                             ReviewLayoutMixin,
                             ReviewMouseMixin,
                             ReportMixin,
+                            BrainRegistrationMixin,
+                            MriVolumeMixin,
                             NeuroWorkflowWidget):
     """The Dynamic Neuro workflow on a static PET / SPECT: own Data, CT/MR registration, Regions (normal
     database settings) and Review pages; the Normalization page of the Dynamic Neuro module with the normal database
@@ -213,8 +224,10 @@ class StaticNeuroPETWidget(ToolbarMixin,
         if key == STEP_REG:
             if method == "exit":
                 self._closeRegSession()
-            elif method == "enter" and self.regResult is not None:
-                self._openRegSession()
+            elif method == "enter":
+                self._syncRegMaskCheck()
+                if self.regResult is not None:
+                    self._openRegSession()
             return
         if key == STEP_REGIONS:
             if method == "exit":
@@ -252,6 +265,9 @@ class StaticNeuroPETWidget(ToolbarMixin,
         segmentation = self.node("Segmentation")
         states[STEP_REGIONS] = (STATE_DONE if segmentation is not None else
                                 STATE_READY if normalized else STATE_WAITING)
+        if self.isFastSurfer():     # the regions from the T1: no normalization needed (the page picks the database)
+            states[STEP_REGIONS] = (STATE_DONE if segmentation is not None else
+                                    STATE_READY if volume is not None else STATE_WAITING)
         states[STEP_REVIEW] = STATE_READY if segmentation is not None else STATE_WAITING
         return states
 

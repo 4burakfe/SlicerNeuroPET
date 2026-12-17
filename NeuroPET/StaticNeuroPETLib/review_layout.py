@@ -52,8 +52,10 @@ class ReviewLayoutMixin:
         attributes = _mainViewportAttributes()
         medial = self._sspMedial()
         self._peelGridShown = self._peelGrid()
+        mrRow = self._mrRowShown()
         for layoutId in nr.LAYOUT_IDS:
-            description = nr.layoutXml(layoutId, attributes, medial, self._tableFor(layoutId), self._peelGridShown)
+            description = nr.layoutXml(layoutId, attributes, medial, self._tableFor(layoutId), self._peelGridShown,
+                                       mrRow)
             if not layoutNode.IsLayoutDescription(layoutId):
                 layoutNode.AddLayoutDescription(layoutId, description)
             elif layoutNode.GetLayoutDescription(layoutId) != description:
@@ -224,6 +226,7 @@ class ReviewLayoutMixin:
         self._endFlash()
         self._syncCameras(False)
         self._noScoreNote(False)
+        self._showRowLabels(False)
         self._restoreSegmentationDisplay()
         layoutManager = slicer.app.layoutManager()
         if layoutManager is not None and layoutManager.layout in nr.LAYOUT_IDS:
@@ -232,10 +235,14 @@ class ReviewLayoutMixin:
                                     else slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
         self._reviewPreviousLayout = None
 
+    def _mrRowShown(self):
+        """Whether the slice layouts have the MR row on top (FastSurfer regions: the patient's T1, Burak 2026-12-17)."""
+        return self._mrRowVolume() is not None
+
     def _reviewSliceWidgets(self):
         layoutManager = slicer.app.layoutManager()
         out = []
-        for row in (nr.PET_ROW, nr.SCORE_ROW):
+        for row in nr.sliceRowKeys(self._mrRowShown()):
             for orientation, _ in nr.ORIENTATIONS:
                 widget = layoutManager.sliceWidget(nr.sliceViewName(row, orientation)) if layoutManager else None
                 if widget is not None:
@@ -246,8 +253,10 @@ class ReviewLayoutMixin:
         layoutManager = slicer.app.layoutManager()
         if layoutManager is None or layoutManager.layout not in nr.LAYOUT_IDS:
             return
+        if self._mrRowShown():
+            self._ensureAnatomyWindow(self._anatomyWindowVolume())
         layers = self._reviewLayers()
-        sliceViews = []
+        sliceViews, mrViews = [], []
         for row, widget in self._reviewSliceWidgets():
             composite = widget.mrmlSliceCompositeNode()
             composite.SetLinkedControl(False)
@@ -258,15 +267,67 @@ class ReviewLayoutMixin:
             composite.SetLabelVolumeID(None)
             composite.SetLinkedControl(True)        # all the review's slice views linked
             widget.sliceController().setVisible(False)
-            sliceViews.append(widget.mrmlSliceNode().GetID())
+            (mrViews if row == nr.MR_ROW else sliceViews).append(widget.mrmlSliceNode().GetID())
             if fit:
                 widget.sliceLogic().FitSliceToAll()
-        self._outlineSegmentation(sliceViews)
+        self._outlineSegmentation(sliceViews, mrViews)
         rainbow = getattr(self, "rainbowPetNode", None)
         self._noScoreNote(rainbow is not None and any(node is rainbow for node in layers(nr.SCORE_ROW)[:2]))
+        self._showRowLabels(True)
         self._setupSspViews(fit)
         self._setupPeelViews(fit)
         self._updateLegends()
+
+    def _rowTitles(self):
+        """{row: what its slices show} (the labels in their upper left corners, Burak 2026-12-17): the MR, the image
+        (PET / SPECT, the parametric map: BPnd ...; '/ MR' over the fusion image), the scores (or the image in
+        rainbow colors without them)."""
+        image = self._petRowTitle()
+        score = self.scoreNode is not None and slicer.mrmlScene.IsNodePresent(self.scoreNode)
+        fused = self._fusionVolume() is not None
+        return {nr.MR_ROW: "MR",
+                nr.PET_ROW: image + (" / MR" if fused else ""),
+                nr.SCORE_ROW: (f"{self._scoreKind()} score" if score else f"{image} (rainbow)")}
+
+    def _showRowLabels(self, shown):
+        """A label in the upper left corner of each review slice view: what its row shows (shown), or none."""
+        labels = getattr(self, "_rowLabelWidgets", None)
+        if labels is None:
+            labels = self._rowLabelWidgets = {}
+        titles = self._rowTitles() if shown else {}
+        wanted = set()
+        for row, widget in (self._reviewSliceWidgets() if shown else []):
+            try:
+                view = widget.sliceView()
+                key = widget.mrmlSliceNode().GetLayoutName()
+                label = labels.get(key)
+                if label is not None:
+                    try:
+                        if label.parent() is not view:
+                            label.setParent(view)
+                    except Exception:       # deleted with its view
+                        label = None
+                if label is None:
+                    label = qt.QLabel(view)
+                    label.setStyleSheet("QLabel { color: white; background-color: rgba(0, 0, 0, 140); "
+                                        "padding: 1px 4px; border-radius: 3px; font-weight: bold; }")
+                    label.setAttribute(qt.Qt.WA_TransparentForMouseEvents)
+                    labels[key] = label
+                label.text = titles.get(row, row)
+                label.adjustSize()
+                label.move(6, 4)
+                label.show()
+                label.raise_()
+                wanted.add(key)
+            except Exception:
+                logging.debug("Static Neuro: no row label", exc_info=True)
+        for key, label in list(labels.items()):
+            if key in wanted:
+                continue
+            try:
+                label.hide()
+            except Exception:
+                labels.pop(key, None)
 
     def _noScoreNote(self, shown):
         """NO_SCORE_NOTE in the lower left corner of the score slices (shown), or taken off."""
@@ -289,8 +350,11 @@ class ReviewLayoutMixin:
         colored = self._scoreColorsNode() if score is not None else None
         greyPet = []        # made once, when a row needs it
         rainbow = self._rainbowPet() if score is None and pet is not None else None
+        mr = self._mrRowVolume()
 
         def layers(row):
+            if row == nr.MR_ROW:        # the patient's MR alone (FastSurfer regions)
+                return mr, None, 0.0
             if row == nr.SCORE_ROW and rainbow is not None:      # no scores: the image in rainbow colors
                 if anatomy is not None:
                     return anatomy, rainbow, float(self.scoreOpacity.value)
@@ -340,12 +404,13 @@ class ReviewLayoutMixin:
                 composite.SetForegroundOpacity(opacity)
                 composite.SetLinkedControl(linked)
 
-    def _outlineSegmentation(self, viewIds):
-        """The regions as outlines (no fill, REVIEW_OUTLINE_THICKNESS px) on the PET and the score slices, hidden with
-        the outline check box; the earlier display restored on leaving."""
+    def _outlineSegmentation(self, viewIds, mrViewIds=()):
+        """The regions as outlines (no fill, REVIEW_OUTLINE_THICKNESS px) on the PET and the score slices (outline
+        check box, default off) and on the MR slices (MR outline check box, default on; Burak 2026-12-17); the earlier
+        display restored on leaving."""
         segmentation = self.node("Segmentation")
         display = segmentation.GetDisplayNode() if segmentation is not None else None
-        if display is None or not viewIds:
+        if display is None or not (viewIds or mrViewIds):
             return
         if self._segmentationDisplay is None or self._segmentationDisplay[0] is not display:
             self._restoreSegmentationDisplay()
@@ -355,19 +420,26 @@ class ReviewLayoutMixin:
                                          display.GetSliceIntersectionThickness()
                                          if hasattr(display, "GetSliceIntersectionThickness") else None)
         self._outlineViewIds = list(viewIds)
+        self._outlineMrViewIds = list(mrViewIds)
         wasModifying = display.StartModify()
         display.SetVisibility(True)
         display.SetVisibility2DFill(False)
         display.SetVisibility2DOutline(True)
         if hasattr(display, "SetSliceIntersectionThickness"):
             display.SetSliceIntersectionThickness(REVIEW_OUTLINE_THICKNESS)
-        self._showOutlines(display, bool(self.outlineCheck.checked) or self._flash is not None)
+        self._showOutlines(display, self._flash is not None)
         display.EndModify(wasModifying)
 
-    def _showOutlines(self, display, show):
-        """The region outlines in the review's slice views, or in none (hidden: out of the views, not fill and outline
-        both off, which Slicer's slice controller warns about at every update)."""
-        viewIds = (getattr(self, "_outlineViewIds", None) or []) if show else []
+    def _showOutlines(self, display, force=False):
+        """The region outlines in the review's slice views as their check boxes say (force: in all of them, a region
+        clicked in the table), or in none (hidden: out of the views, not fill and outline both off, which Slicer's
+        slice controller warns about at every update)."""
+        viewIds = []
+        if force or self.outlineCheck.checked:
+            viewIds += getattr(self, "_outlineViewIds", None) or []
+        mrCheck = getattr(self, "outlineMrCheck", None)
+        if force or (mrCheck is not None and mrCheck.checked):
+            viewIds += getattr(self, "_outlineMrViewIds", None) or []
         self._setViewNodeIds(display, viewIds or ["vtkMRMLViewNodeNone"])
 
     def _restoreSegmentationDisplay(self):

@@ -412,3 +412,23 @@ def test_patient_group_regression():
     assert "extrapolated" in nr.regressionNote(header, 85) and nr.regressionNote(header, 60) == ""
     assert "mean age" in nr.regressionNote(header, None)
     assert nr.groupTitle(normaldb.AGE_REGRESSION) == "Age regression"
+
+
+def test_layout_mr_row():
+    """FastSurfer regions: the MR slices on top of the PET and the scores (3 x 3 slices, Burak 2026-12-17)."""
+    def tags(layoutId, **kwargs):
+        return [v.getAttribute("singletontag") for v in xml.dom.minidom.parseString(
+            nr.layoutXml(layoutId, ' name="main"', **kwargs)).getElementsByTagName("view")]
+    slices = tags(nr.LAYOUT_SLICES, mrRow=True)
+    assert len(slices) == 10        # 3 x 3 slices and the table
+    expected = [nr.sliceViewName(row, o) for row in (nr.MR_ROW, nr.PET_ROW, nr.SCORE_ROW) for o, _ in nr.ORIENTATIONS]
+    assert slices[:9] == expected
+    assert nr.sliceRowKeys() == (nr.PET_ROW, nr.SCORE_ROW)
+    for layoutId in nr.LAYOUT_IDS:
+        withMr, without = tags(layoutId, mrRow=True), tags(layoutId)
+        assert len(withMr) == len(set(withMr)), layoutId
+        mr = [t for t in withMr if t.startswith(nr.VIEW_PREFIX + nr.MR_ROW)]
+        hasSlices = nr.sliceViewName(nr.PET_ROW, "Axial") in without
+        assert len(mr) == (3 if hasSlices else 0), layoutId
+        assert len(withMr) - len(without) == len(mr), layoutId
+    assert 'viewlabel" action="default">MA<' in nr.layoutXml(nr.LAYOUT_SLICES, mrRow=True)

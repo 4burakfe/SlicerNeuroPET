@@ -83,6 +83,7 @@ class DataPageMixin:
         self.contrastCombo.toolTip = ("Contrast of the CT/MR, read from the DICOM tags. It picks the template of "
                                       "step 3 when the MR is normalized (a CT is not: the PET/SPECT is).")
         form.addRow("Contrast:", self.contrastCombo)
+        self._buildRegionMethodRow(form)        # Regions: atlas (normalization) or FastSurfer (the patient's T1)
         self.extraSelector = slicer.qMRMLCheckableNodeComboBox()
         self.extraSelector.nodeTypes = ["vtkMRMLScalarVolumeNode"]
         self.extraSelector.hideChildNodeTypes = ["vtkMRMLLabelMapVolumeNode"]
@@ -279,3 +280,4 @@ class DataPageMixin:
                 self.anatomyInfo.text = (f"Recognised as <b>{contrast}</b> ({reason})." if contrast else
                                          f"Contrast not recognised ({reason}); the T1 template is used unless you "
                                          "pick one.")
+        self._syncRegionMethod()

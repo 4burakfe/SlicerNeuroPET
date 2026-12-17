@@ -138,7 +138,7 @@ class ReviewCutMixin:
             unsaved(node)
             nodes[(orientation, side)] = node
         _, normal = self._slicePlane(sliceNode)
-        direction, _ = ssp.cutCamera(nr.cutDirection(side))
+        direction, _ = ssp.cutCamera(nr.cutDirection(side), self._sspRotation())
         # the slice's normal towards the camera: its positive side taken off, else the negative (Slicer's
         # ClipNegativeSpace keeps the negative side: it takes the positive one off)
         state = (slicer.vtkMRMLClipNode.ClipNegativeSpace if float(np.dot(normal, direction)) > 0
@@ -190,7 +190,7 @@ class ReviewCutMixin:
                 modelDisplay.SetClipping(True)
             else:
                 origin, normal = self._slicePlane(planes[orientation])
-                direction, _ = ssp.cutCamera(nr.cutDirection(side))
+                direction, _ = ssp.cutCamera(nr.cutDirection(side), self._sspRotation())
                 plane = vtk.vtkPlane()
                 plane.SetOrigin(*origin)
                 plane.SetNormal(*ssp.cutNormal(normal, direction))
@@ -350,7 +350,7 @@ class ReviewCutMixin:
             if camera is None:
                 continue
             if scale:
-                direction, up = ssp.cutCamera(nr.cutDirection(side))
+                direction, up = ssp.cutCamera(nr.cutDirection(side), self._sspRotation())
                 wasModifying = camera.StartModify()
                 camera.SetFocalPoint(*center)
                 camera.SetPosition(*(center + SSP_CAMERA_DISTANCE * direction))

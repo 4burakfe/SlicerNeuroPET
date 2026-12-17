@@ -36,6 +36,8 @@ import zipfile
 
 import numpy as np
 
+from . import fastsurfer as fsr
+
 FORMAT_VERSION = 2      # 2: one folder per subject (subjects/<id>/: maps, native image, its info, transform)
 HEADER_NAME = "database.json"
 SUBJECTS_CSV = "subjects.csv"
@@ -136,7 +138,14 @@ SUBJECT_COLUMNS = ("id", "age", "sex", "scanDate", "added", "suvFile", "suvrFile
                    # dynamic: {map name: file} (JSON), the regions' TAC fit values (JSON), their TACs (CSV)
                    "mapFiles", "fitsFile", "tacsFile",
                    # dynamic: the Data step's smoothing of the frames (FWHM mm, 0: none), the series file it came from
-                   "seriesSmoothingMm", "sourceFile")
+                   "seriesSmoothingMm", "sourceFile",
+                   # dynamic: regions edited by hand (Segment Editor; "1"), the edited segmentation's file, the
+                   # reference region's kind ("atlas" / "manual") and volume (mL)
+                   "regionsEdited", "regionsFile", "referenceKind", "referenceVolumeMl",
+                   # FastSurfer databases (regionMethod fastsurfer): the volumes of the subject's structures (CSV)
+                   "volumesFile",
+                   # static FastSurfer database: the subject's regional values (CSV, no maps)
+                   "regionValuesFile")
 # How the subjects' maps are stored (shown in the Pipeline of a database; written into database.json)
 STORAGE = {"grid": "MNI ICBM 152 2009c, 1 mm (the reference mask's grid)", "interpolation": "linear",
            "smoothing": "none (the database's FWHM is applied when the mean / SD are computed, and to the patient)",
@@ -228,7 +237,7 @@ NORM_KEYS = ("method", "template", "engine", "linear", "deformable", "brainMask"
 NORM_SPACINGS = ((4.0, "4 mm"), (3.0, "3 mm"), (2.0, "2 mm"), (1.5, "1.5 mm"), (1.0, "1 mm"))
 NORM_QUALITIES = (("Fastest", "Fastest"), ("Fast", "Fast"), ("Standard", "Standard"), ("Thorough", "Thorough"))
 NORM_GRIDS = ((80.0, "80 mm"), (50.0, "50 mm"), (30.0, "30 mm"), (20.0, "20 mm"), (10.0, "10 mm"))
-NORM_SYN_PRESETS = (("Gentle", "Gentle"), ("Standard", "Standard"), ("Strong", "Strong"))
+NORM_SYN_PRESETS = (("Gentle", "Gentle"), ("Moderate", "Moderate"), ("Standard", "Standard"), ("Strong", "Strong"))
 NORM_SYN_SPACINGS = ((4.0, "4 mm"), (3.0, "3 mm"), (2.0, "2 mm"), (1.5, "1.5 mm"))
 # the methods of a dynamic database: its summed image is normalized (the frames follow with the same transform)
 DYNAMIC_NORM_METHODS = (("", "Not specified"), (NORM_PET, "Summed PET to MR template"),
@@ -243,13 +252,29 @@ DYNAMIC_NORM_METHODS = (("", "Not specified"), (NORM_PET, "Summed PET to MR temp
 # SRTM2 (the reference's k2' fixed: given, or per subject the median of its regions' SRTM fits) is the default: SRTM
 # drifts to BPnd at its bound where a target is close to a scaled copy of the reference (a white matter reference,
 # coarse early frames)
+#
+# Plasma input models (2026-12-15, Burak: tracers without a reference region, an arterial input function = AIF): every
+# subject's series needs its blood data (BIDS *_blood.tsv next to the series, or an input function in a derivative
+# folder: kinetics "bloodFolders"); a subject without it is not added (the database's maps need the measured input).
+# Their maps: VT (Logan, 1TC) or Ki (Patlak), and the ratio to the database's reference region fitted with the same
+# input (DVR = VT / VT_ref, KiR = Ki / Ki_ref: the reference region here only normalizes, it need not be free of
+# specific binding); Patlak can keep MRGlu (Ki x the subject's plasma glucose / LC, participants.tsv).
 KINETIC_MODELS = (("SRTM2", "SRTM2 (reference k2' fixed, basis functions)"),
                   ("SRTM", "SRTM (simplified reference tissue, basis functions)"),
                   ("LoganRef", "Logan plot (reference region)"),
-                  ("SUVR", "SUVR (ratio in a late time window)"))
+                  ("SUVR", "SUVR (ratio in a late time window)"),
+                  ("Logan", "Logan plot (arterial plasma input, AIF)"),
+                  ("1TC", "1TC (arterial plasma input, AIF; basis functions)"),
+                  ("Patlak", "Patlak plot (arterial plasma input, AIF)"))
 KINETIC_MAPS = {"SRTM2": ("BPnd", "R1", "k2"), "SRTM": ("BPnd", "R1", "k2"), "LoganRef": ("DVR", "BPnd"),
-                "SUVR": ("SUVR",)}
-PRIMARY_MAPS = {"SRTM2": "BPnd", "SRTM": "BPnd", "LoganRef": "BPnd", "SUVR": "SUVR"}
+                "SUVR": ("SUVR",), "Logan": ("VT", "DVR"), "1TC": ("VT", "K1", "DVR"), "Patlak": ("Ki", "KiR")}
+# maps a database of the model may keep besides its own (Patlak: MRGlu needs every subject's plasma glucose)
+KINETIC_OPTIONAL_MAPS = {"Patlak": ("MRGlu",)}
+PRIMARY_MAPS = {"SRTM2": "BPnd", "SRTM": "BPnd", "LoganRef": "BPnd", "SUVR": "SUVR", "Logan": "VT", "1TC": "VT",
+                "Patlak": "Ki"}
+PLASMA_MODELS = ("Logan", "1TC", "Patlak")
+REFERENCE_MODELS = ("SRTM2", "SRTM", "LoganRef", "SUVR")
+DEFAULT_LUMPED_CONSTANT = 0.65              # kinetics.DEFAULT_LUMPED_CONSTANT
 DEFAULT_KINETIC_MODEL = "SRTM2"
 KINETIC_WEIGHTINGS = (("duration", "Frame duration"), ("uniform", "Uniform"),
                       ("counts", "Frame duration / activity"))         # kinetics.WEIGHTINGS
@@ -269,7 +294,22 @@ def defaultKinetics(model=DEFAULT_KINETIC_MODEL):
         raise ValueError(f"Unknown kinetic model {model!r}; one of {', '.join(KINETIC_MAPS)}")
     return {"model": model, "maps": list(KINETIC_MAPS[model]), "primaryMap": PRIMARY_MAPS[model],
             "weighting": KINETIC_WEIGHTINGS[0][0], "timeZero": TIME_FIRST_FRAME, "tStarMin": DEFAULT_TSTAR_MIN,
-            "window": {"startMinutes": None, "endMinutes": None}, "k2ref": None, "clipNegative": True}
+            "window": {"startMinutes": None, "endMinutes": None}, "k2ref": None, "clipNegative": True,
+            # every model: the frames ending after it are left out (None: the whole series)
+            "endMin": None,
+            # plasma input models: the folders (relative to the BIDS dataset, e.g. "derivatives/idif_aorta") searched
+            # for a series' blood / input function files besides its own folder; the lumped constant of MRGlu
+            "bloodFolders": [], "lumpedConstant": DEFAULT_LUMPED_CONSTANT}
+
+
+def isPlasmaModel(model):
+    """Whether a kinetic model needs an arterial (plasma) input function."""
+    return model in PLASMA_MODELS
+
+
+def modelMaps(model):
+    """(required maps, optional maps) of a kinetic model in a database."""
+    return tuple(KINETIC_MAPS.get(model, ())), tuple(KINETIC_OPTIONAL_MAPS.get(model, ()))
 
 
 def kinetics(header):
@@ -291,10 +331,17 @@ def kineticErrors(settings):
     if model not in KINETIC_MAPS:
         return [f"Pick the kinetic model ({', '.join(KINETIC_MAPS)})"]
     maps = list(settings.get("maps") or [])
-    if sorted(maps) != sorted(KINETIC_MAPS[model]):
-        errors.append(f"A {model} database keeps all of its maps: {', '.join(KINETIC_MAPS[model])}")
-    if settings.get("primaryMap") not in KINETIC_MAPS[model]:
-        errors.append(f"The primary map of a {model} database is one of {', '.join(KINETIC_MAPS[model])}")
+    required, optional = modelMaps(model)
+    if not set(required) <= set(maps) or not set(maps) <= set(required) | set(optional) or len(set(maps)) != len(maps):
+        errors.append(f"A {model} database keeps all of its maps: {', '.join(required)}"
+                      + (f" (and may keep {', '.join(optional)})" if optional else ""))
+    if settings.get("primaryMap") not in maps:
+        errors.append(f"The primary map of a {model} database is one of {', '.join(maps or required)}")
+    endMin = settings.get("endMin")
+    if endMin not in (None, "") and headerNumber(endMin, -1.0) <= 0:
+        errors.append("The scan end must be above 0 min (or not given: the whole series)")
+    if isPlasmaModel(model) and headerNumber(settings.get("lumpedConstant", DEFAULT_LUMPED_CONSTANT), -1.0) <= 0:
+        errors.append("The lumped constant must be above 0")
     if settings.get("weighting") not in dict(KINETIC_WEIGHTINGS):
         errors.append("Unknown frame weighting")
     if settings.get("timeZero") not in dict(KINETIC_TIME_ZEROS):
@@ -303,7 +350,7 @@ def kineticErrors(settings):
         tStar = float(settings.get("tStarMin"))
     except (TypeError, ValueError):
         tStar = -1.0
-    if model == "LoganRef" and tStar <= 0:
+    if model in ("LoganRef", "Logan", "Patlak") and tStar <= 0:
         errors.append("t* of the Logan plot must be above 0 min")
     k2ref = settings.get("k2ref")
     if k2ref not in (None, "") and headerNumber(k2ref, -1.0) <= 0:
@@ -326,7 +373,9 @@ def kineticOptions(settings):
             "k2ref": None if settings.get("k2ref") in (None, "") else float(settings["k2ref"]),
             "window": (None if window.get("startMinutes") is None or window.get("endMinutes") is None
                        else (float(window["startMinutes"]), float(window["endMinutes"]))),
-            "clipNegative": bool(settings.get("clipNegative", True))}
+            "clipNegative": bool(settings.get("clipNegative", True)),
+            "endMin": None if settings.get("endMin") in (None, "") else float(settings["endMin"]),
+            "lumpedConstant": float(settings.get("lumpedConstant") or DEFAULT_LUMPED_CONSTANT)}
 
 
 def kineticsText(settings, short=False):
@@ -341,6 +390,14 @@ def kineticsText(settings, short=False):
     parts = [f"{dict(KINETIC_MODELS).get(model, model)}; maps {maps} (primary {settings['primaryMap']})",
              f"{dict(KINETIC_WEIGHTINGS).get(settings['weighting'], settings['weighting']).lower()} weighting",
              "time zero: " + dict(KINETIC_TIME_ZEROS).get(settings["timeZero"], settings["timeZero"]).lower()]
+    if isPlasmaModel(model):
+        parts.append("arterial input function (blood data of every series)")
+        if model in ("Logan", "Patlak"):
+            parts.append(f"t* {float(settings['tStarMin']):g} min")
+        if "MRGlu" in settings["maps"]:
+            parts.append(f"MRGlu with LC {float(settings.get('lumpedConstant') or DEFAULT_LUMPED_CONSTANT):g}")
+    if settings.get("endMin") not in (None, ""):
+        parts.append(f"scan end {float(settings['endMin']):g} min")
     if model == "LoganRef":
         parts.append(f"t* {float(settings['tStarMin']):g} min"
                      + (f", k2' {float(settings['k2ref']):g}/min" if settings.get("k2ref") not in (None, "") else ""))
@@ -398,6 +455,8 @@ def regionAtlasTitle(key):
     """'CerebrA PET, broad regions' of a region atlas key (the segmentation's name from the atlas library)."""
     if not key:
         return ""
+    if key == fsr.REGION_ATLAS:
+        return fsr.REGIONS_TITLE
     from . import neuro
     return neuro.regionAtlasTitle(key)
 
@@ -794,8 +853,8 @@ def radiopharmaceuticalTitle(header):
 
 # The database picker's filters (Burak 2026-12-13): a value of the column, ALL for any
 FILTER_ALL = ""
-FILTER_KEYS = (("radiopharmaceutical", "Radiopharmaceutical"), ("registration", "Registration"),
-               ("reference", "Reference region"))
+FILTER_KEYS = (("radiopharmaceutical", "Radiopharmaceutical"), ("regionMethod", "Region method"),
+               ("registration", "Registration"), ("reference", "Reference region"))
 
 
 def filterChoices(summaries, key):
@@ -896,6 +955,11 @@ def newHeader(name, mode=STATIC, kind=USER_DEFINED, **fields):
         "smoothingFwhmMm": 0.0,
         "referenceErosionMm": 0.0,
         "regionAtlas": DEFAULT_REGION_ATLAS,
+        # how the regions are made (Burak 2026-12-16): "atlas" (normalized to the space, the region atlas) or
+        # "fastsurfer" (the subject's own T1 by FastSurfer, DeepNeuroSeg; no voxel maps, the regional values and the
+        # structures' volumes); fastSurfer: its settings (fastsurfer.fastSurferSettings)
+        "regionMethod": fsr.ATLAS,
+        "fastSurfer": None,
         "regionGrowMm": 0.0,
         "growInto": GROW_NO_WM,
         "normalization": emptyNormalization(),
@@ -918,6 +982,13 @@ def newHeader(name, mode=STATIC, kind=USER_DEFINED, **fields):
         if key not in header:
             raise KeyError(key)
         header[key] = value
+    if fsr.isFastSurfer(header):    # the FastSurfer regions: their own key, no normalization
+        header["regionMethod"] = fsr.FASTSURFER
+        header["regionAtlas"] = fsr.REGION_ATLAS
+        header["fastSurfer"] = fsr.fastSurferSettings(header)
+        header["normalization"] = emptyNormalization()
+    else:
+        header["regionMethod"] = fsr.ATLAS
     if mode == DYNAMIC:         # the primary map (the one compared first) is the database's map type
         header["kinetics"] = kinetics(header)
         header["mapType"] = header["kinetics"]["primaryMap"]
@@ -942,7 +1013,7 @@ def validateHeader(header):
         if header.get("modality") != PET:
             errors.append("A dynamic database is a PET database")
         errors.extend(kineticErrors(header.get("kinetics")))
-        if not errors and header.get("mapType") not in KINETIC_MAPS[header["kinetics"]["model"]]:
+        if not errors and header.get("mapType") not in header["kinetics"]["maps"]:
             errors.append("The map type of a dynamic database is one of its model's maps")
     elif header.get("mapType") not in mapTypes(header.get("modality")):
         errors.append(f"The map type of a {header.get('modality')} database is "
@@ -969,6 +1040,13 @@ def validateHeader(header):
         errors.append("The reference erosion cannot be negative")
     if float(header.get("regionGrowMm") or 0) < 0:
         errors.append("The region growth cannot be negative")
+    if header.get("regionMethod") not in (None, "") and header.get("regionMethod") not in dict(fsr.REGION_METHODS):
+        errors.append("Unknown region method (atlas or fastsurfer)")
+    if fsr.isFastSurfer(header):
+        if header.get("referenceRegion") != REF_ATLAS:
+            errors.append("The reference region of a FastSurfer database is one of its structures")
+        if header.get("ageRegression"):
+            errors.append("The age regression is for voxel maps (a FastSurfer database has none)")
     if not isRegionAtlas(header.get("regionAtlas")):
         errors.append("Unknown region atlas (a segmentation and its grouping, e.g. CerebrA:regions)")
     if not str(header.get("space") or "").strip():
@@ -1632,8 +1710,8 @@ def deleteDatabase(folder, root):
 
 def summary(folder, header):
     """Table row of a database: {"name", "kind", "modality", "mode", "model", "nuclide", "tracer", "subjects",
-    "reference", "radiopharmaceutical", "registration", "segmentation", "ageGroups", "ageModel", "created", "statistics",
-    "version"}."""
+    "reference", "radiopharmaceutical", "registration", "segmentation", "regionMethod", "ageGroups", "ageModel",
+    "created", "statistics", "version"}."""
     stats = header.get("statistics") or {}
     if header.get("kind") == PREDEFINED:
         state = "Predefined maps"
@@ -1656,13 +1734,28 @@ def summary(folder, header):
         "subjects": subjectCount(folder, header),
         "reference": referenceTitle(header),
         "radiopharmaceutical": radiopharmaceuticalTitle(header),
-        "registration": registrationTitle(header.get("normalization")),
+        "registration": ("None (own T1)" if fsr.isFastSurfer(header) else
+                         registrationTitle(header.get("normalization"))),
         "segmentation": regionAtlasTitle(header.get("regionAtlas") or DEFAULT_REGION_ATLAS),
+        "regionMethod": fsr.regionMethodTitle(header),
         "ageGroups": ", ".join(ageGroupText(g) for g in groups) if header.get("ageStratified") and groups else "No",
         "ageModel": ageModelText(header),
         "created": str(header.get("created", ""))[:10],
         "statistics": state,
+        "editedRegions": editedRegionsCount(folder, header),
     }
+
+
+def editedRegionsCount(folder, header):
+    """'2 / 20' of a dynamic database's subjects whose regions were edited by hand; '' for a static database or
+    when the subjects cannot be read."""
+    if not isDynamic(header):
+        return ""
+    try:
+        subjects = readSubjects(folder)
+    except Exception:       # noqa: BLE001 - a table cell
+        return ""
+    return f"{sum(1 for s in subjects if subjectRegionsEdited(s))} / {len(subjects)}" if subjects else "0"
 
 
 TEMPLATE_NAME = "template.nii.gz"
@@ -1742,6 +1835,57 @@ def summedFileName(subjectId, extension=".nii.gz"):
 def fitsFileName(subjectId):
     """A dynamic subject's regional TAC fit values (JSON)."""
     return f"{subjectDir(subjectId)}/{safeName(subjectId) or 'subject'}_fits.json"
+
+
+def subjectRegionsEdited(subject):
+    """Whether a dynamic subject's regions were edited by hand (subjects.csv regionsEdited)."""
+    return str((subject or {}).get("regionsEdited") or "").strip().lower() in ("1", "true", "yes")
+
+
+def editedRegionsText(subjects, listed=8):
+    """'2 of 20 subjects (manual reference 52.1-60.3 mL): sub-01, sub-03' of the subjects whose regions were edited
+    by hand; 'none (all atlas)' when there are subjects and none was edited, '' without subjects."""
+    subjects = list(subjects or [])
+    if not subjects:
+        return ""
+    edited = [s for s in subjects if subjectRegionsEdited(s)]
+    if not edited:
+        return "none (atlas regions and reference)"
+    volumes = []
+    for subject in edited:
+        try:
+            volumes.append(float(subject.get("referenceVolumeMl")))
+        except (TypeError, ValueError):
+            pass
+    size = ""
+    if volumes:
+        low, high = min(volumes), max(volumes)
+        size = f" (manual reference {low:.1f} mL)" if abs(high - low) < 0.05 else \
+            f" (manual reference {low:.1f}-{high:.1f} mL)"
+    ids = [str(s.get("id", "")) for s in edited]
+    return (f"{len(edited)} of {len(subjects)} subjects{size}: " + ", ".join(ids[:listed])
+            + (" ..." if len(ids) > listed else ""))
+
+
+def editedRegionsFileName(subjectId):
+    """A dynamic subject's regions edited by hand (Segment Editor), as they were used: subjects/<id>/
+    regions_edited.seg.nrrd."""
+    return f"{subjectDir(subjectId)}/regions_edited.seg.nrrd"
+
+
+def volumesFileName(subjectId):
+    """A FastSurfer database subject's structure volumes (CSV: Region, Volume (mL))."""
+    return f"{subjectDir(subjectId)}/{safeName(subjectId) or 'subject'}{fsr.VOLUMES_FILE_SUFFIX}"
+
+
+def regionValuesFileName(subjectId):
+    """A static FastSurfer database subject's regional values (CSV: Region, SUVmean, SUVR, Volume (mL))."""
+    return f"{subjectDir(subjectId)}/{safeName(subjectId) or 'subject'}{fsr.REGION_VALUES_FILE_SUFFIX}"
+
+
+def fastSurferRegionsFileName(subjectId):
+    """A FastSurfer database subject's regions as they were used (the segmentation in its own T1)."""
+    return f"{subjectDir(subjectId)}/regions_fastsurfer.seg.nrrd"
 
 
 def regionsCsvName(subjectId):

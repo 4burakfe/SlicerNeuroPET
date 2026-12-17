@@ -12,6 +12,7 @@ Tags read (node attributes, {name: value}):
 import os
 import re
 
+from . import fastsurfer as fsr
 from . import normaldb
 
 STATIC_PREFIX = "StaticPET."
@@ -260,6 +261,10 @@ def regionSettings(folder, header):
         if reference == normaldb.REF_ATLAS else None,
         "smoothingFwhmMm": float(header.get("smoothingFwhmMm") or 0.0),
         "mapType": header.get("mapType", ""),
+        # FastSurfer databases (regions from the subject's own T1): the method and the cortex growth
+        "regionMethod": fsr.regionMethod(header),
+        "cortexGrowMm": fsr.fastSurferSettings(header)["cortexGrowMm"],
+        "cortexGrowInto": fsr.fastSurferSettings(header)["growInto"],
     }
 
 
@@ -275,6 +280,14 @@ def referenceMaskDrop(settings):
 def settingsText(settings):
     """One line per setting of regionSettings(), for the page."""
     grow = settings["growMm"]
+    if settings.get("regionMethod") == fsr.FASTSURFER:
+        cortex = settings.get("cortexGrowMm") or 0.0
+        return [f"Regions: {fsr.REGIONS_TITLE}",
+                "Grow cortex: " + (f"{cortex:g} mm ({dict(fsr.GROW_INTO).get(settings.get('cortexGrowInto'), '')})"
+                                   if cortex > 0 else "off"),
+                f"Reference: {settings['referenceTitle'] or 'none'}"
+                + (f", eroded {settings['erodeReferenceMm']:g} mm" if settings["erodeReferenceMm"] > 0 else ""),
+                "Maps: none (the regional values and the structures' volumes)"]
     lines = [f"Regions: {normaldb.regionAtlasTitle(settings['regionAtlas'])}",
              "Grow regions: " + (f"{grow:g} mm" + (f" ({normaldb.GROW_INTO_TEXT[settings['growInto']]})"
                                                     if normaldb.GROW_INTO_TEXT.get(settings["growInto"]) else "")
@@ -353,6 +366,61 @@ def readParticipant(tsvPath, subject):
             if str(row.get("participant_id", "")).strip().lower() in wanted:
                 return {k: (v or "").strip() for k, v in row.items() if k}
     return {}
+
+
+# participants.tsv columns that tell the subject's group (the first one found), and the group words of normals
+PARTICIPANT_GROUP_COLUMNS = ("diagnosis", "group", "dx", "condition", "clinical_group", "cohort", "status")
+NORMAL_GROUP_WORDS = ("control", "controls", "healthy", "normal", "normals", "hc", "cn", "nc", "hv", "volunteer",
+                      "volunteers")
+
+
+def participantGroupColumn(columns):
+    """The participants.tsv column that holds the subjects' group (diagnosis, group, ...), "" when none."""
+    lowered = {str(c).strip().lower(): c for c in columns or () if c}
+    for name in PARTICIPANT_GROUP_COLUMNS:
+        if name in lowered:
+            return lowered[name]
+    return ""
+
+
+def isNormalGroup(value):
+    """True when a participants.tsv group value names normal subjects (Control, healthy control, HC, CN, ...)."""
+    words = [w for w in re.split(r"[^a-z0-9]+", str(value or "").lower()) if w]
+    return any(w in NORMAL_GROUP_WORDS for w in words)
+
+
+def bidsSubjectChoices(files):
+    """One entry per BIDS image for a subject picker: {"path", "subject", "group", "age", "sex", "normal"}, with the
+    group (diagnosis, ...) from the dataset's participants.tsv. normal: the group names normals; True when the
+    dataset has no group column or the subject no row (nothing says otherwise)."""
+    import csv
+    tables = {}
+    choices = []
+    for path in files or ():
+        subject = bidsSubjectId(path)
+        tsv = findParticipants(path)
+        if tsv not in tables:
+            rows, column = {}, ""
+            if tsv:
+                try:
+                    with open(tsv, newline="", encoding="utf-8-sig") as f:
+                        reader = csv.DictReader(f, delimiter="\t")
+                        column = participantGroupColumn(reader.fieldnames)
+                        for row in reader:
+                            key = str(row.get("participant_id", "") or "").strip().lower()
+                            if key:
+                                rows[key if key.startswith("sub-") else "sub-" + key] = {
+                                    k: (v or "").strip() for k, v in row.items() if k}
+                except (OSError, UnicodeDecodeError, csv.Error):
+                    rows, column = {}, ""
+            tables[tsv] = (rows, column)
+        rows, column = tables[tsv]
+        row = rows.get(subject.lower(), {}) if subject else {}
+        group = row.get(column, "") if column else ""
+        choices.append({"path": path, "subject": subject or os.path.basename(path), "group": group,
+                        "age": row.get("age", ""), "sex": row.get("sex", "") or row.get("gender", ""),
+                        "normal": isNormalGroup(group) if column and row else True})
+    return choices
 
 
 def _bidsUnits(entities, sidecar):

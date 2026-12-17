@@ -41,11 +41,57 @@ from DICOMGatedDynamicPETLib import registration as reg  # noqa: E402
 from DICOMGatedDynamicPETLib import resampling  # noqa: E402
 from DICOMGatedDynamicPETLib.hardendialog import hardenDialog  # noqa: E402
 from NeuroPETLib import credits, neuro, normaldb  # noqa: E402
+from NeuroPETLib import fastsurfer as fsr  # noqa: E402
 from NeuroPETLib import staticneuro as sn  # noqa: E402
 from DICOMGatedDynamicPETLib import synreg  # noqa: E402  (the SyN step runs in PET4D's iterative engine)
 from NeuroPETLib.banner import MergenBanner  # noqa: E402
 from NeuroWorkflowLib import scenestate  # noqa: E402
 from NeuroWorkflowLib.steplist import STEP_ROW_SPACING, fitStepRows  # noqa: E402
+
+
+
+def _enableCrashTrace():
+    """A native crash (stack overflow, access violation) leaves no Python traceback in the Slicer log: faulthandler
+    writes the Python stacks of all threads to %TEMP%/NeuroPET_crash_trace.txt instead (developer aid, Burak
+    2026-12-16: a 0xc00000fd stack overflow after the FastSurfer review). Once per Slicer session."""
+    if getattr(sys, "_neuroPetCrashTrace", None) is not None:
+        return
+    try:
+        import faulthandler
+        import tempfile
+        import time
+        handle = open(os.path.join(tempfile.gettempdir(), "NeuroPET_crash_trace.txt"), "a", encoding="utf-8")
+        handle.write(f"\n--- Slicer session {time.strftime('%Y-%m-%d %H:%M:%S')} (pid {os.getpid()}) ---\n")
+        handle.flush()
+        faulthandler.enable(file=handle, all_threads=True)
+        sys._neuroPetCrashTrace = handle         # kept open for the whole session
+    except Exception:       # noqa: BLE001 - only a developer aid
+        logging.debug("Neuro: no crash trace file", exc_info=True)
+
+
+_enableCrashTrace()
+
+
+class _StageTimer:
+    """Logs how long each stage of a slow path took (developer aid, Burak 2026-12-16: the first FastSurfer regions
+    load froze for minutes while a second load took 2 s): 'Neuro timing <what>: stage 1.2 s, ...'."""
+
+    def __init__(self, what):
+        import time
+        self._time = time.perf_counter
+        self.what = what
+        self.start = self.last = self._time()
+        self.stages = []
+
+    def mark(self, stage):
+        now = self._time()
+        self.stages.append(f"{stage} {now - self.last:.1f} s")
+        self.last = now
+
+    def done(self):
+        logging.info(f"Neuro timing {self.what}: " + ", ".join(self.stages)
+                     + f" (total {self._time() - self.start:.1f} s)")
+
 
 PREFIX = "DynamicPET."
 REG_PREFIX = "DynamicPET.Registration."
@@ -59,6 +105,28 @@ VOLUME_CHANGE_ATTRIBUTE = NEURO_PREFIX + "NormalizationVolumeChange"
 NORMALIZED_SUFFIX = " MNI"
 REGIONS_NAME = "CerebrA regions"
 REFERENCE_SUFFIX = " (reference)"
+# regions edited by hand (Regions step: Load regions and edit, the Segment Editor), on the segmentation (saved with
+# the scene): "1" once a segment changed after the regions were loaded; the count of the edits (the Compare step's
+# maps and fits are made again after an edit) and the global VTK modified time of the last one
+REGIONS_EDITED_ATTRIBUTE = NEURO_PREFIX + "RegionsEdited"
+REGIONS_EDIT_COUNT_ATTRIBUTE = NEURO_PREFIX + "RegionsEditCount"
+REGIONS_EDIT_TIME_ATTRIBUTE = NEURO_PREFIX + "RegionsEditTime"
+EDIT_REGIONS_TEXT = "Load regions and edit (Segment Editor)"
+# The region method (Data step, Burak 2026-12-16): the atlas of a template space after the normalization, or FastSurfer
+# on the patient's own T1 (DeepNeuroSeg; the normalization is not used). On the parameter node and on the regions.
+REGION_METHOD_PARAMETER = NEURO_PREFIX + "RegionMethod"
+REGION_METHOD_ATTRIBUTE = NEURO_PREFIX + "RegionMethod"
+# FastSurfer: the labels of the T1 (a label map node saved with the scene, so the regions can be made again without
+# running the networks again), the volumes of the structures in the T1 (JSON {name: mL}) on the regions, the
+# Modeling tables' volume column (PET4D DynamicPETModeling.SEGMENT_VOLUMES_ATTRIBUTE)
+FASTSURFER_LABELS_ROLE = "FastSurferLabels"
+FASTSURFER_SOURCE_ATTRIBUTE = "DeepNeuroSeg.SourceVolumeID"
+FASTSURFER_VOLUMES_ATTRIBUTE = NEURO_PREFIX + "FastSurferVolumesMl"
+FASTSURFER_REFERENCE_EROSION_ATTRIBUTE = NEURO_PREFIX + "ReferenceErosionMm"
+SEGMENT_VOLUMES_ATTRIBUTE = "DynamicPET.Modeling.SegmentVolumesMl"
+FASTSURFER_REGIONS_SUFFIX = " FastSurfer regions"
+SETTINGS_FASTSURFER_DEVICE = "NeuroPET/FastSurferDevice"
+FASTSURFER_DEVICES = (("auto", "Automatic (GPU when available)"), ("cuda", "CUDA GPU"), ("cpu", "CPU"))
 # Settings: the space and the region atlas picked last (the atlas library: neuro.listSpaces / listSegmentations)
 SETTINGS_SPACE = "NeuroPET/Space"
 SETTINGS_DYNAMIC_IMPORT_FOLDER = "DICOMGatedDynamicPET/DynamicNeuro/ImportFolder"
@@ -245,6 +313,11 @@ NORMALIZATION_FREE_CORES = 2
 # The PET is registered to the skull-stripped template by default (the scalp of the T1 has no PET counterpart);
 # the CT/MR is registered to the whole template.
 NORMALIZATION_BRAIN_MASK = {METHOD_PET: True, METHOD_ANATOMY: False, METHOD_PET_TEMPLATE: True}
+# the CT/MR registration step (Dynamic: the embedded PET4D panel; Static: its page), Burak 2026-12-16: the first step
+# starts from the images' centres of mass (real centres of mass in the iterative engine: settings["centreOfMass"]),
+# the PET shown at 0.3 over the CT/MR
+REG_INITIALIZATION = "useMomentsAlign"
+REG_FUSION_OPACITY = 0.3
 NORMALIZATION_INITIALIZATION = {METHOD_PET: "useMomentsAlign", METHOD_ANATOMY: "useGeometryAlign",
                                 METHOD_PET_TEMPLATE: "useMomentsAlign"}
 # A CT (CT/MR method): its brain only (skull stripped, brain window) on a grid of about this voxel size, registered to
@@ -986,8 +1059,10 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
     def harden(self, sequence, template, linearNode, action, grid, spacing=None, interpolation="Linear",
                description="", method=METHOD_PET, anatomy=None):
         """Resample the series (and its summed image) through the normalization chain onto the template field of
-        view (DynamicPETRegistrationLogic.harden); with METHOD_ANATOMY the CT/MR is normalized too. Returns (undo,
-        sequence, summed, normalized CT/MR or None)."""
+        view (DynamicPETRegistrationLogic.harden); the CT/MR is normalized too with METHOD_ANATOMY, and with the PET
+        methods when the PET was registered to it (petInAnatomySpace: the chain maps the template onto it too), so
+        that it can go into a normal database with the PET. Returns (undo, sequence, summed, normalized CT/MR or
+        None)."""
         from DynamicPETRegistration import DynamicPETRegistrationLogic
         regLogic = DynamicPETRegistrationLogic()
         summed = regLogic.summedVolumeOf(sequence)
@@ -1003,7 +1078,7 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
             if newSummed is not None and summed is not None:
                 newSummed.SetName(slicer.mrmlScene.GenerateUniqueName(summed.GetName() + NORMALIZED_SUFFIX))
         normalized = None
-        if method == METHOD_ANATOMY and anatomy is not None:
+        if anatomy is not None and (method == METHOD_ANATOMY or self.petInAnatomySpace(sequence, anatomy)):
             try:
                 normalized = self.normalizedAnatomy(anatomy, template, linearNode)
             except Exception:
@@ -1188,7 +1263,7 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
     def loadRegions(self, labelsPath, entries, referencePath=None, referenceName=None, referenceEntries=None,
                     name=REGIONS_NAME, overlayPath=None, referenceOverlayPath=None, growMm=0.0, erodeReferenceMm=0.0,
                     allowedMask=None, target=None, referenceMaskPath=None, referenceGroups=(),
-                    referenceMaskArray=None, dropReferenceRegions=None, referenceMembers=None):
+                    referenceMaskArray=None, dropReferenceRegions=None, referenceMembers=None, segmentTags=None):
         """A segmentation of the atlas labels (labelsPath, entries [(value, name, color)]) with their names. The
         reference region referenceName comes from referencePath (another version of the atlas on the same grid, e.g.
         the bilateral one, with its referenceEntries) as a segment of its own, or, when referencePath is labelsPath
@@ -1207,7 +1282,9 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
         region of the label map (one layer; None: DROP_REFERENCE_REGIONS), else the reference a segment overlapping
         the regions; never when those regions would be most of the regions (a whole-brain reference). The members:
         the regions at least half in the reference before erosion; with referenceMaskPath, in the region
-        referenceMembers of the reference atlas (the atlas region the mask is made of; else in the mask). Returns
+        referenceMembers of the reference atlas (the atlas region the mask is made of; else in the mask). segmentTags:
+        {segment name: {tag: value}} set on the new segments before they are copied into target (a tag set on the
+        shown segmentation re-renders all its segments: 94 FastSurfer tags took 82 s, Burak 2026-12-16). Returns
         (segmentation node, reference segment ID or None). The regions are made in a new segmentation and only on
         success copied into target: a failure (an empty reference region, another grid) leaves target as it was and
         no new segmentation behind."""
@@ -1336,10 +1413,19 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
             labelNode.GetDisplayNode().SetAndObserveColorNodeID(colorNode.GetID())
             segmentation = scene.AddNewNodeByClass("vtkMRMLSegmentationNode", scene.GenerateUniqueName(name))
             segmentation.CreateDefaultDisplayNodes()
+            if segmentation.GetDisplayNode() is not None:
+                # not drawn while its segments are named and tagged (each change redraws all of them)
+                segmentation.GetDisplayNode().SetVisibility(False)
             segmentation.SetReferenceImageGeometryParameterFromVolumeNode(labelNode)
             if not slicer.modules.segmentations.logic().ImportLabelmapToSegmentationNode(labelNode, segmentation):
                 raise RuntimeError("Could not make the CerebrA segmentation")
             self._nameSegments(segmentation, regionEntries)
+            if segmentTags:
+                seg = segmentation.GetSegmentation()
+                for index in range(seg.GetNumberOfSegments()):
+                    segment = seg.GetNthSegment(index)
+                    for tag, value in (segmentTags.get(segment.GetName()) or {}).items():
+                        segment.SetTag(tag, str(value))
             referenceId = None
             if reference is not None and not drop:
                 # the regions stay whole, the reference overlaps them (a labelmap layer of its own)
@@ -1368,6 +1454,7 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
             if display is not None:
                 display.SetOpacity2DFill(0.3)
                 display.SetVisibility3D(False)
+                display.SetVisibility(True)
             done = True
         finally:
             for node in (source, labelNode, colorNode, referenceNode, overlayNode):
@@ -1605,6 +1692,143 @@ class NeuroWorkflowLogic(ScriptedLoadableModuleLogic):
                 return segmentId
         return None
 
+    @staticmethod
+    def regionsEdited(segmentation):
+        """Whether the regions were edited by hand after they were loaded (Load regions and edit)."""
+        return segmentation is not None and segmentation.GetAttribute(REGIONS_EDITED_ATTRIBUTE) == "1"
+
+    @staticmethod
+    def regionsEditCount(segmentation):
+        try:
+            return int(segmentation.GetAttribute(REGIONS_EDIT_COUNT_ATTRIBUTE) or 0) if segmentation else 0
+        except ValueError:
+            return 0
+
+    # --- FastSurfer regions (DeepNeuroSeg, the patient's own T1) ---------------------------------------------------
+    @staticmethod
+    def regionMethodOf(segmentation):
+        """fsr.ATLAS or fsr.FASTSURFER: how the regions of a segmentation were made."""
+        if segmentation is None:
+            return fsr.ATLAS
+        return fsr.FASTSURFER if segmentation.GetAttribute(REGION_METHOD_ATTRIBUTE) == fsr.FASTSURFER else fsr.ATLAS
+
+    @staticmethod
+    def fastSurferLabelsNode(t1, result, node=None):
+        """The labels FastSurfer drew on the T1 (result: DeepNeuroSegLogic.runLabels, aparc as [i, j, k] on the
+        conformed grid, the cortex not grown) as a label map node saved with the scene (node: one to fill again)."""
+        scene = slicer.mrmlScene
+        if node is None or not scene.IsNodePresent(node):
+            node = scene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode",
+                                           scene.GenerateUniqueName(f"{t1.GetName()} FastSurfer labels"))
+        array = np.ascontiguousarray(np.transpose(np.asarray(result["aparc"], dtype=np.int16), (2, 1, 0)))
+        node.SetIJKToRASMatrix(_vtkMatrix(np.asarray(result["vox2ras"], dtype=float)))
+        slicer.util.updateVolumeFromArray(node, array)
+        node.CreateDefaultDisplayNodes()
+        node.SetAttribute(FASTSURFER_SOURCE_ATTRIBUTE, t1.GetID())
+        node.SetAttribute("DeepNeuroSeg.Method", fsr.METHOD_NAME)
+        try:
+            node.SetAttribute("DeepNeuroSeg.Weights", fsr.segLogic().weightsVersion())
+        except Exception:       # noqa: BLE001 - only a note
+            pass
+        node.SetAttribute(NEURO_PREFIX + "FastSurferSeconds", f"{float(result.get('seconds') or 0):.0f}")
+        node.SetAttribute(NEURO_PREFIX + "FastSurferDevice", str(result.get("device") or ""))
+        return node
+
+    def loadFastSurferRegions(self, labelsNode, referenceName=fsr.DEFAULT_REFERENCE,
+                              cortexGrowMm=fsr.DEFAULT_CORTEX_GROW_MM, growInto=fsr.DEFAULT_GROW_INTO,
+                              erodeReferenceMm=fsr.DEFAULT_REFERENCE_EROSION_MM, target=None, name=None):
+        """Regions of the FastSurfer labels of a T1 (fastSurferLabelsNode): every structure as it is (left and right
+        separate, 'Putamen L'), the cortical parcels grown by cortexGrowMm (into growInto: DeepNeuroSeg's
+        GROW_OUTSIDE / GROW_OUTSIDE_WM; never into other structures), the reference region (a structure with the
+        sides merged, e.g. 'Cerebellum cortex', or a group: fsr.REFERENCE_GROUPS) eroded by erodeReferenceMm, made as
+        loadRegions makes the atlas's. The volumes of the structures (before the growth) are kept on the segmentation
+        (FASTSURFER_VOLUMES_ATTRIBUTE, and SEGMENT_VOLUMES_ATTRIBUTE for the Modeling tables). Returns (segmentation,
+        reference segment ID, {structure: mL})."""
+        timer = _StageTimer("FastSurfer regions")
+        segLogic = fsr.segLogic()
+        labels = np.rint(slicer.util.arrayFromVolume(labelsNode)).astype(np.int16)          # [k, j, i]
+        ijkToRas = _ijkToRas(labelsNode)
+        entries = fsr.regionEntries(segLogic.labelRows(), present=np.unique(labels))
+        if not entries:
+            raise ValueError(f"'{labelsNode.GetName()}' has no FastSurfer labels.")
+        if referenceName and not fsr.regionValues(entries, referenceName):
+            raise ValueError(f"No structure '{referenceName}' in the FastSurfer labels.")
+        volumes = fsr.structureVolumes(labels, ijkToRas, entries)
+        timer.mark("labels + volumes")
+        grown = labels
+        if cortexGrowMm and cortexGrowMm > 0:
+            grown = np.ascontiguousarray(np.transpose(segLogic.growCortex(
+                np.transpose(labels, (2, 1, 0)), float(cortexGrowMm), ijkToRas, growInto), (2, 1, 0)))
+        folder = os.path.join(slicer.app.temporaryPath, "NeuroPET_FastSurfer")
+        path = os.path.join(folder, f"regions_{labelsNode.GetID()}.nrrd")
+        labelsPath, _ = self._saveLabelMap(grown, ijkToRas, path)
+        timer.mark("growth + label map saved")
+        try:
+            segmentation, referenceId = self.loadRegions(
+                labelsPath, entries, None, referenceName, None,
+                name=name or (labelsNode.GetName().replace(" FastSurfer labels", "") + FASTSURFER_REGIONS_SUFFIX),
+                growMm=0.0, erodeReferenceMm=float(erodeReferenceMm or 0.0), target=target,
+                referenceGroups=fsr.referenceGroups(),
+                # the FreeSurfer numbers tagged on the new segments, before they reach the shown segmentation
+                segmentTags={n: {"FreeSurferLabel": v} for v, n, _ in entries})
+        finally:
+            try:
+                os.remove(labelsPath)
+            except OSError:
+                pass
+        segmentation.SetAttribute(REGION_METHOD_ATTRIBUTE, fsr.FASTSURFER)
+        segmentation.SetAttribute(NEURO_PREFIX + "Atlas", fsr.METHOD_NAME)
+        for key in ("DeepNeuroSeg.Method", "DeepNeuroSeg.Weights", FASTSURFER_SOURCE_ATTRIBUTE):
+            segmentation.SetAttribute(key, labelsNode.GetAttribute(key) or "")
+        segmentation.SetAttribute("DeepNeuroSeg.CortexGrowMm", f"{float(cortexGrowMm or 0):g}")
+        segmentation.SetAttribute("DeepNeuroSeg.CortexGrowInto", growInto if cortexGrowMm else "")
+        segmentation.SetAttribute(FASTSURFER_REFERENCE_EROSION_ATTRIBUTE, f"{float(erodeReferenceMm or 0):g}")
+        segmentation.SetAttribute(FASTSURFER_VOLUMES_ATTRIBUTE, fsr.volumesJson(volumes))
+        segmentation.SetAttribute(SEGMENT_VOLUMES_ATTRIBUTE, fsr.volumesJson(
+            fsr.segmentVolumes(volumes, referenceName, REFERENCE_SUFFIX)))
+        timer.mark("segmentation (loadRegions) + attributes")
+        timer.done()
+        return segmentation, referenceId, volumes
+
+    @staticmethod
+    def clearFastSurferAttributes(segmentation):
+        """Atlas regions loaded into a segmentation that held FastSurfer ones: their notes go."""
+        if segmentation is None:
+            return
+        for key in (FASTSURFER_VOLUMES_ATTRIBUTE, SEGMENT_VOLUMES_ATTRIBUTE, FASTSURFER_REFERENCE_EROSION_ATTRIBUTE,
+                    "DeepNeuroSeg.Method", "DeepNeuroSeg.Weights", FASTSURFER_SOURCE_ATTRIBUTE,
+                    "DeepNeuroSeg.CortexGrowMm", "DeepNeuroSeg.CortexGrowInto"):
+            segmentation.RemoveAttribute(key)
+        segmentation.SetAttribute(REGION_METHOD_ATTRIBUTE, fsr.ATLAS)
+
+    @staticmethod
+    def fastSurferVolumes(segmentation):
+        """{structure: mL} of FastSurfer regions ({} for atlas regions)."""
+        if segmentation is None:
+            return {}
+        return fsr.readVolumesJson(segmentation.GetAttribute(FASTSURFER_VOLUMES_ATTRIBUTE))
+
+    @staticmethod
+    def segmentVolumeMl(segmentation, segmentId):
+        """Volume of a segment (mL) from its binary labelmap; None when it cannot be read."""
+        if segmentation is None or not segmentId:
+            return None
+        segment = segmentation.GetSegmentation().GetSegment(segmentId)
+        if segment is None:
+            return None
+        try:
+            array = slicer.util.arrayFromSegmentInternalBinaryLabelmap(segmentation, segmentId)
+            image = segment.GetRepresentation(
+                slicer.vtkSegmentationConverter.GetSegmentationBinaryLabelmapRepresentationName())
+            if array is None or image is None:
+                return 0.0
+            spacing = image.GetSpacing()
+            count = int(np.count_nonzero(array == segment.GetLabelValue()))
+            return count * float(spacing[0] * spacing[1] * spacing[2]) / 1000.0
+        except Exception:
+            logging.debug("Neuro: could not measure the segment", exc_info=True)
+            return None
+
 
 # ---------------------------------------------------------------------------
 # Widget
@@ -1745,6 +1969,7 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.pages[STEP_DATA] = self._buildDataPage()
         self.pages[STEP_NORM] = self._buildNormPage()
         self.pages[STEP_REGIONS] = self._buildRegionsPage()
+        self._setupNormFastSurfer()
 
         self.refreshTimer = qt.QTimer()
         self.refreshTimer.setSingleShot(True)
@@ -2007,6 +2232,7 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                       "protocol, TR / TE). It picks the template of step 4 when the CT/MR is "
                                       "normalized.")
         form.addRow("Contrast:", self.contrastCombo)
+        self._buildRegionMethodRow(form)
         layout.addWidget(box)
         dicomButton = qt.QPushButton("Open the DICOM browser")
         dicomButton.toolTip = "Load the dynamic PET ('dynamic Bq/ml') and the CT/MR from DICOM"
@@ -2032,6 +2258,116 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             SETTINGS_RESAMPLE_METHOD, self.resampleMethodCombo.currentData))
         self._syncResampling()
         return page
+
+    # --- the region method (Burak 2026-12-16): atlas after the normalization, or FastSurfer on the patient's T1 ------
+    def _buildRegionMethodRow(self, form):
+        """The Data page's 'Regions' row: the atlas of a template space (default) or FastSurfer on the patient's own
+        T1 (needs the DeepNeuroSeg extension and a T1 MR)."""
+        self.regionMethodCombo = qt.QComboBox()
+        for key, title in fsr.REGION_METHODS:
+            self.regionMethodCombo.addItem(title, key)
+        self.regionMethodCombo.toolTip = (
+            "How the brain regions are made. Atlas: the image is normalized to a template space (Normalization step) "
+            "and the regions of an atlas of that space are used. FastSurfer: the patient's own T1 MR is segmented "
+            "(FastSurferVINN, DeepNeuroSeg extension; DKT cortex and subcortical structures) in the Regions step and "
+            "the PET, registered to the T1 in the CT/MR step, is analysed in the patient's space (no normalization; "
+            "the normal databases made with FastSurfer only). Needs the T1 MR as the CT / MR.")
+        form.addRow("Regions:", self.regionMethodCombo)
+        self.regionMethodInfo = qt.QLabel()
+        self.regionMethodInfo.wordWrap = True
+        self.regionMethodInfo.setStyleSheet("color: #7d868d")
+        form.addRow("", self.regionMethodInfo)
+        self.regionMethodCombo.connect("activated(int)", lambda i: self.onRegionMethodChanged())
+
+    def pickedRegionMethod(self):
+        return self._parameter().GetParameter(REGION_METHOD_PARAMETER) or fsr.ATLAS
+
+    def regionMethod(self):
+        """The region method in use: FastSurfer when it was picked and can be used (_fastSurferProblem), else the
+        atlas."""
+        if self.pickedRegionMethod() == fsr.FASTSURFER and not self._fastSurferProblem():
+            return fsr.FASTSURFER
+        return fsr.ATLAS
+
+    def isFastSurfer(self):
+        return self.regionMethod() == fsr.FASTSURFER
+
+    def _regionAnatomy(self):
+        """The image FastSurfer segments: the CT / MR of the Data step."""
+        return self.anatomy()
+
+    def _anatomyContrast(self):
+        """(contrast, reason) of the CT / MR of the Data step (the page's choice, else read from the tags)."""
+        return self.contrast()
+
+    def _regionImage(self):
+        """The image the regions are put on (Dynamic: the series)."""
+        return self.sequence()
+
+    def _fastSurferProblem(self):
+        """'' when FastSurfer can be used, else why not: the DeepNeuroSeg extension, a T1 MR, an image not normalized
+        to a template yet."""
+        reason = fsr.unavailableReason()
+        if reason:
+            return reason
+        anatomy = self._regionAnatomy()
+        if anatomy is None:
+            return "Pick the patient's T1 MR as the CT / MR: FastSurfer segments the T1."
+        contrast = self._anatomyContrast()[0]
+        if contrast != fsr.CONTRAST:
+            return (f"The CT / MR is {contrast or 'not recognised'}: FastSurfer needs a T1-weighted MR (set the "
+                    "Contrast to T1 when it is one).")
+        image = self._regionImage()
+        if image is not None and image.GetAttribute(NEURO_PREFIX + "Template"):
+            return ("The image is normalized to a template already: FastSurfer regions lie on the patient's T1 (load "
+                    "the image again).")
+        return ""
+
+    def _syncRegionMethod(self):
+        """The 'Regions' row: FastSurfer offered only when it can be used, the method in use shown."""
+        if not hasattr(self, "regionMethodCombo"):
+            return
+        problem = self._fastSurferProblem()
+        index = self.regionMethodCombo.findData(fsr.FASTSURFER)
+        try:
+            item = self.regionMethodCombo.model().item(index)
+            item.setEnabled(not problem)
+            item.setToolTip(problem or "FastSurfer on the patient's T1 (DeepNeuroSeg)")
+        except Exception:       # noqa: BLE001 - a combo without a standard item model
+            pass
+        method = self.regionMethod()
+        self.regionMethodCombo.blockSignals(True)
+        self.regionMethodCombo.setCurrentIndex(max(0, self.regionMethodCombo.findData(method)))
+        self.regionMethodCombo.blockSignals(False)
+        if self.pickedRegionMethod() == fsr.FASTSURFER and problem:
+            self.regionMethodInfo.text = f"<span style='color:#c0392b'>FastSurfer is off: {problem}</span>"
+        elif method == fsr.FASTSURFER:
+            self.regionMethodInfo.text = (
+                "FastSurfer: register the image to the T1 in the CT/MR step; the regions are made from the T1 in the "
+                "Regions step. The Normalization step only picks the normal database (FastSurfer databases).")
+        else:
+            self.regionMethodInfo.text = "" if not problem else f"FastSurfer: {problem}"
+
+    def onRegionMethodChanged(self):
+        """A region method picked: regions made the other way are not the workflow's any more (they stay in the
+        scene), the databases are listed again (a FastSurfer workflow takes FastSurfer databases only)."""
+        picked = self.regionMethodCombo.currentData or fsr.ATLAS
+        if picked == fsr.FASTSURFER and self._fastSurferProblem():
+            slicer.util.warningDisplay(self._fastSurferProblem(), windowTitle="Regions")
+            picked = fsr.ATLAS
+        self._parameter().SetParameter(REGION_METHOD_PARAMETER, picked)
+        self._regionMethodChanged()
+
+    def _regionMethodChanged(self):
+        segmentation = self.node("Segmentation")
+        if segmentation is not None and self.logic.regionMethodOf(segmentation) != self.regionMethod():
+            self.setNode("Segmentation", None)
+            self._parameter().SetParameter(NEURO_PREFIX + "ReferenceSegment", "")
+            self._regionsVersion = getattr(self, "_regionsVersion", 0) + 1
+        if hasattr(self, "_fillDatabases"):
+            self._fillDatabases(force=True)
+        self._syncRegionMethod()
+        self.refresh()
 
     def _onResampleSpacingChanged(self, value):
         qt.QSettings().setValue(SETTINGS_RESAMPLE_MM, float(value))
@@ -2176,8 +2512,13 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 self.setNode("Sequence", (original or nodes)[-1])
         if self.anatomy() is None:
             from DynamicPETRegistration import fixedCandidates
+            # not the workflow's own volumes (a saved scene: the Compare step's maps and score map, its other nodes)
+            parameter = self._parameter()
+            own = {parameter.GetNthNodeReferenceID(role, 0) for role in
+                   (parameter.GetNthNodeReferenceRole(i) for i in range(parameter.GetNumberOfNodeReferenceRoles()))}
             candidates = [n for n in fixedCandidates() if not n.GetAttribute(ATLAS_FILE_ATTRIBUTE)
-                          and not n.GetAttribute(NEURO_PREFIX + "Template")]
+                          and not n.GetAttribute(NEURO_PREFIX + "Template")
+                          and not n.GetAttribute("DynamicPET.Modeling.Map") and n.GetID() not in own]
             if candidates:
                 self.setNode("Anatomy", candidates[0])
         self._syncDataPage()
@@ -2242,6 +2583,9 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             qt.QApplication.restoreOverrideCursor()
             dialog.close()
             dialog.deleteLater()
+        # the series file, kept with a database subject made from it (Process again in the Database Manager)
+        sequence.SetAttribute(NEURO_PREFIX + "ImportedFrom", os.path.abspath(path))
+        self.importedSeriesFile = os.path.abspath(path)
         self.sequenceSelector.setCurrentNode(sequence)
         if summed is not None:
             slicer.util.setSliceViewerLayers(background=summed, fit=True)
@@ -2352,7 +2696,11 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         listWidget.setCurrentRow(0)
         listWidget.setMinimumWidth(480)
         layout.addWidget(listWidget)
-        buttons = qt.QDialogButtonBox(qt.QDialogButtonBox.Ok | qt.QDialogButtonBox.Cancel)
+        # OK / Cancel added one by one (PythonQt takes the OR of the standard buttons for the constructor's
+        # orientation: a box without buttons; Burak 2026-12-17)
+        buttons = qt.QDialogButtonBox()
+        buttons.addButton("OK", qt.QDialogButtonBox.AcceptRole).setDefault(True)
+        buttons.addButton("Cancel", qt.QDialogButtonBox.RejectRole)
         buttons.connect("accepted()", dialog.accept)
         buttons.connect("rejected()", dialog.reject)
         listWidget.connect("itemDoubleClicked(QListWidgetItem*)", lambda item: dialog.accept())
@@ -2404,6 +2752,7 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def _updateDataInfo(self):
         self._syncPatientFields()
+        self._syncRegionMethod()
         self._syncSmoothing()
         self._syncResampling()
         sequence = self.sequence()
@@ -2726,6 +3075,40 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.onNormEngineChanged()
         return page
 
+    def _setupNormFastSurfer(self):
+        """The Normalization page with FastSurfer regions: a note, the normal database box only (a widget with the
+        property 'fastSurferKeep'), the normalization hidden."""
+        page = self.pages[STEP_NORM]
+        layout = page.layout()
+        self.normFastSurferNote = qt.QLabel(
+            "<b>FastSurfer regions</b> (Data step): the image is not normalized; the regions are made from the "
+            "patient's own T1 in the Regions step. Pick a FastSurfer normal database here if the patient is to be "
+            "added to one (only FastSurfer databases are listed).")
+        self.normFastSurferNote.wordWrap = True
+        self.normFastSurferNote.setProperty("fastSurferKeep", True)
+        self.normFastSurferNote.visible = False
+        layout.insertWidget(0, self.normFastSurferNote)
+        self._normPageWidgets = []
+        for index in range(layout.count()):
+            widget = layout.itemAt(index).widget()
+            if widget is not None and not widget.property("fastSurferKeep"):
+                self._normPageWidgets.append(widget)
+        self._normHiddenForFastSurfer = None        # {widget: visible} while hidden
+
+    def _syncNormPageForMethod(self):
+        if not hasattr(self, "normFastSurferNote"):
+            return
+        fastSurfer = self.isFastSurfer()
+        self.normFastSurferNote.visible = fastSurfer
+        if fastSurfer and self._normHiddenForFastSurfer is None:
+            self._normHiddenForFastSurfer = [(w, not w.isHidden()) for w in self._normPageWidgets]
+            for widget in self._normPageWidgets:
+                widget.visible = False
+        elif not fastSurfer and self._normHiddenForFastSurfer is not None:
+            for widget, visible in self._normHiddenForFastSurfer:
+                widget.visible = visible
+            self._normHiddenForFastSurfer = None
+
     def _addTemplateRows(self, form):
         """More rows under the template choice (the Static Neuro module's normal database template)."""
 
@@ -2867,14 +3250,21 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._defaultsForCt = isCt
         initialization, masked = self._normalizationDefaults(self.method())
         self.normInitCombo.setCurrentIndex(self.normInitCombo.findData(initialization))
-        self.maskCheck.checked = masked
+        self.maskCheck.checked = self._brainMaskDefault(self.method(), masked)
+
+    def _brainMaskDefault(self, method, masked):
+        """The brain mask default of a method (the normal database's when one is picked: database.py)."""
+        return masked
+
+    def _onNormPageEnter(self):
+        """The Normalization page shown with the image not normalized (the normal database's settings: database.py)."""
 
     def onMethodChanged(self, *args):
         method = self.method()
         self._defaultsForCt = method == METHOD_ANATOMY and self._anatomyIsCt()
         initialization, masked = self._normalizationDefaults(method)
         self.normInitCombo.setCurrentIndex(self.normInitCombo.findData(initialization))
-        self.maskCheck.checked = masked
+        self.maskCheck.checked = self._brainMaskDefault(method, masked)
         self._templateChosen = False        # another method: its default template again
         self._updateTemplateChoice()
         self._clearNormalization()
@@ -3584,6 +3974,7 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         layout = qt.QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         box = qt.QGroupBox("Regions")
+        self.atlasRegionsBox = box
         form = qt.QFormLayout(box)
         self.regionsInfo = qt.QLabel()
         self.regionsInfo.wordWrap = True
@@ -3645,16 +4036,27 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         form.addRow("Output segmentation:", self.regionsTargetSelector)
         self.loadRegionsButton = _button(self.LOAD_REGIONS_TEXT)
         form.addRow(self.loadRegionsButton)
+        self.editRegionsButton = _button(EDIT_REGIONS_TEXT, role="secondary")
+        self.editRegionsButton.toolTip = (
+            "Load the regions (as above; with a database, its regions and reference region) and open them in the "
+            "Segment Editor on the patient's normalized CT / MR (the summed PET when there is none) with the PET "
+            "over it, to correct them for this patient: the reference region too. Every later step (Modeling fits "
+            "and voxel maps, Review/Compare, Add to database) takes the edited segmentation as it is; the atlas is "
+            "not loaded again. Come back to this module when done. Loading the regions again (the button above) "
+            "starts again from the atlas.")
+        form.addRow(self.editRegionsButton)
         self.regionsLabel = qt.QLabel()
         self.regionsLabel.wordWrap = True
         form.addRow(self.regionsLabel)
         layout.addWidget(box)
+        self._buildFastSurferBox(layout)
         layout.addStretch(1)
         self.segmentationCombo.connect("currentIndexChanged(int)", lambda i: self._fillGroupings())
         self.groupingCombo.connect("currentIndexChanged(int)", lambda i: self._onRegionAtlasChanged())
         self.referenceRegionCombo.connect("currentIndexChanged(int)", lambda i: self._updateRegionsCredits())
         self._updateRegionsCredits()
         self.loadRegionsButton.connect("clicked()", self.onLoadRegions)
+        self.editRegionsButton.connect("clicked()", self.onEditRegions)
         return page
 
     def regionAtlasKey(self):
@@ -3744,6 +4146,14 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.referenceRegionCombo.blockSignals(False)
 
     def _updateRegionsPage(self):
+        fastSurfer = self.isFastSurfer()
+        if hasattr(self, "fastSurferBox"):
+            self.atlasRegionsBox.visible = not fastSurfer
+            self.fastSurferBox.visible = fastSurfer
+        if fastSurfer:
+            self._updateFastSurferBox()
+            self.loadRegionsButton.enabled = self.fsRunButton.enabled
+            return
         self._fillReferenceRegions()
         sequence = self.sequence()
         normalized = sequence is not None and bool(sequence.GetAttribute(NEURO_PREFIX + "Template"))
@@ -3763,9 +4173,19 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 self.regionsTargetSelector.setCurrentNode(segmentation)
         if not text:
             text.append(f"'{sequence.GetName()}' is in the template space. Load the regions.")
+        if segmentation is not None and self.logic.regionsEdited(segmentation):
+            text.append("<b>The regions were edited by hand</b> (Segment Editor): the later steps take them as they "
+                        "are.")
         self.regionsInfo.text = " ".join(text)
         self.loadRegionsButton.enabled = files and sequence is not None
+        self._syncEditRegionsButton()
         self._updateRegionsCredits()
+
+    def _syncEditRegionsButton(self):
+        if hasattr(self, "editRegionsButton"):
+            self.editRegionsButton.enabled = self.loadRegionsButton.enabled
+        if hasattr(self, "fsEditButton"):
+            self.fsEditButton.enabled = self.fsRunButton.enabled
 
     def _updateRegionsCredits(self):
         """Description, references and license of the region atlas (and of the pons when it is the reference)."""
@@ -3775,10 +4195,15 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.regionsCredits.setHtml(credits.regionsHtml(key, self.referenceRegionCombo.currentText,
                                                         neuro.regionAtlasTitle(key) if key else ""))
 
-    def onLoadRegions(self):
+    def onLoadRegions(self, moveOn=True):
+        """Loads the regions (from the atlas, or the database's; with the FastSurfer method from the patient's T1)
+        into the output segmentation; moveOn: the next step shown. Returns the segmentation (None when not loaded).
+        Edits by hand made before are gone."""
+        if self.isFastSurfer():
+            return self.onLoadFastSurferRegions(moveOn)
         sequence = self.sequence()
         if sequence is None:
-            return
+            return None
         if not sequence.GetAttribute(NEURO_PREFIX + "Template") and not slicer.util.confirmOkCancelDisplay(
                 "The image is not normalized (Normalization step), so the regions will not lie on the brain. "
                 "Load them anyway?", windowTitle="Regions"):
@@ -3787,29 +4212,461 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             arguments = self._regionsArguments()
         except ValueError as error:
             slicer.util.errorDisplay(str(error), windowTitle="Regions")
-            return
+            return None
+        self._watchRegionEdits(None)        # loading writes the segments: not an edit
         qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
         try:
             segmentation, referenceId = self.logic.loadAtlasRegions(self.atlas, **arguments)
         except Exception as error:
             logging.exception("Neuro: could not load the regions")
             slicer.util.errorDisplay(f"Could not load the regions:\n{error}")
-            return
+            return None
         finally:
             qt.QApplication.restoreOverrideCursor()
+        self.logic.clearFastSurferAttributes(segmentation)
+        return self._regionsLoaded(segmentation, referenceId, moveOn, self.regionsTargetSelector, self.regionsLabel)
+
+    def _regionsLoaded(self, segmentation, referenceId, moveOn, targetSelector, label):
+        """Regions just loaded (atlas or FastSurfer): the workflow's segmentation and reference, not edited."""
+        for name in (REGIONS_EDITED_ATTRIBUTE, REGIONS_EDIT_TIME_ATTRIBUTE):
+            segmentation.RemoveAttribute(name)
+        segmentation.SetAttribute(REGIONS_EDIT_COUNT_ATTRIBUTE, str(self.logic.regionsEditCount(segmentation) + 1))
         old = self.node("Segmentation")
         if old is segmentation:
             old = None
         self.setNode("Segmentation", segmentation)
-        self.regionsTargetSelector.setCurrentNode(segmentation)
+        targetSelector.setCurrentNode(segmentation)
         self._parameter().SetParameter(NEURO_PREFIX + "ReferenceSegment", referenceId or "")
         self._regionsVersion = getattr(self, "_regionsVersion", 0) + 1     # Modeling takes its reference again
         count = len(self.logic.segmentIds(segmentation))
         reference = segmentation.GetSegmentation().GetSegment(referenceId).GetName() if referenceId else None
-        self.regionsLabel.text = (f"'{segmentation.GetName()}': {count} segments"
-                                  + (f", reference '{reference}'" if reference else ", no reference region") + "."
-                                  + (f" (The earlier '{old.GetName()}' is still in the scene.)" if old else ""))
-        self.showStep(self.STEP_AFTER_REGIONS)
+        label.text = (f"'{segmentation.GetName()}': {count} segments"
+                      + (f", reference '{reference}'" if reference else ", no reference region") + "."
+                      + (f" (The earlier '{old.GetName()}' is still in the scene.)" if old else ""))
+        if moveOn:
+            self.showStep(self.STEP_AFTER_REGIONS)
+        return segmentation
+
+    # --- FastSurfer regions (the patient's own T1, DeepNeuroSeg) -------------------------------------------------
+    def _buildFastSurferBox(self, layout):
+        box = qt.QGroupBox("FastSurfer regions (the patient's T1)")
+        box.visible = False
+        self.fastSurferBox = box
+        form = qt.QFormLayout(box)
+        self.fsInfo = qt.QLabel()
+        self.fsInfo.wordWrap = True
+        form.addRow(self.fsInfo)
+        self.fsReferenceCombo = qt.QComboBox()
+        for name in fsr.defaultReferenceNames():
+            self.fsReferenceCombo.addItem(name)
+        self.fsReferenceCombo.toolTip = (
+            "Reference region of the reference tissue models: a FastSurfer structure with both sides together "
+            "(default the cerebellar cortex), or the whole cerebellum (cortex and white matter). It is left out of the "
+            "regions and is a segment of its own, '<name> (reference)'.")
+        form.addRow("Reference region:", self.fsReferenceCombo)
+        self.fsErodeSpin = qt.QDoubleSpinBox()
+        self.fsErodeSpin.setRange(0.0, 10.0)
+        self.fsErodeSpin.setDecimals(1)
+        self.fsErodeSpin.singleStep = 0.5
+        self.fsErodeSpin.suffix = " mm"
+        self.fsErodeSpin.specialValueText = "Off"
+        self.fsErodeSpin.value = fsr.DEFAULT_REFERENCE_EROSION_MM
+        self.fsErodeSpin.toolTip = ("Erode the reference region, so spill-over from the neighbouring tissue does not "
+                                    "reach it.")
+        form.addRow("Erode reference:", self.fsErodeSpin)
+        growRow = qt.QHBoxLayout()
+        self.fsGrowSpin = qt.QDoubleSpinBox()
+        self.fsGrowSpin.setRange(0.0, 5.0)
+        self.fsGrowSpin.setDecimals(1)
+        self.fsGrowSpin.singleStep = 0.5
+        self.fsGrowSpin.suffix = " mm"
+        self.fsGrowSpin.specialValueText = "Off"
+        self.fsGrowSpin.value = fsr.DEFAULT_CORTEX_GROW_MM
+        self.fsGrowSpin.toolTip = (
+            "Grow the cortical parcels outward by this distance (each voxel to its nearest parcel; never into another "
+            "structure), so the cortex catches the spill-out of its activity at the PET resolution. Off by default "
+            "(the regions as FastSurfer drew them; growing into the sulcal CSF lowers the means more the wider the "
+            "sulci). The Review step's 3D views show the regions grown anyway (its '3D regions grown' setting, display "
+            "only). The volumes in the tables are those of the structures as FastSurfer drew them.")
+        self.fsGrowIntoCombo = qt.QComboBox()
+        for key, title in fsr.GROW_INTO:
+            self.fsGrowIntoCombo.addItem(title, key)
+        self.fsGrowIntoCombo.toolTip = ("Where the cortex grows: the unlabelled voxels around the brain, or also the "
+                                        "white matter")
+        growRow.addWidget(self.fsGrowSpin)
+        growRow.addWidget(self.fsGrowIntoCombo, 1)
+        form.addRow("Grow cortex:", growRow)
+        self.fsGrowSpin.connect("valueChanged(double)", lambda v: self._applyFastSurferLock())
+        self.fsDeviceCombo = qt.QComboBox()
+        for key, title in FASTSURFER_DEVICES:
+            self.fsDeviceCombo.addItem(title, key)
+        self.fsDeviceCombo.setCurrentIndex(max(0, self.fsDeviceCombo.findData(
+            qt.QSettings().value(SETTINGS_FASTSURFER_DEVICE) or "auto")))
+        self.fsDeviceCombo.toolTip = ("Where the networks run: a CUDA GPU (about a minute) when PyTorch has one, "
+                                      "else the CPU (several minutes)")
+        self.fsDeviceCombo.connect("currentIndexChanged(int)", lambda i: qt.QSettings().setValue(
+            SETTINGS_FASTSURFER_DEVICE, self.fsDeviceCombo.currentData))
+        form.addRow("Run on:", self.fsDeviceCombo)
+        self.fsTargetSelector = self._nodeSelector(
+            ["vtkMRMLSegmentationNode"],
+            "Segmentation the regions are written into (its segments are replaced). 'Create new' makes a new one.")
+        self.fsTargetSelector.noneDisplay = "Create new segmentation"
+        form.addRow("Output segmentation:", self.fsTargetSelector)
+        self.fsRunButton = _button(self.LOAD_REGIONS_TEXT.replace("Load regions", "Make the FastSurfer regions"))
+        self.fsRunButton.toolTip = (
+            "Segment the T1 with FastSurfer (once per T1: the labels are kept in the scene) and make the regions with "
+            "the settings above")
+        form.addRow(self.fsRunButton)
+        buttons = qt.QHBoxLayout()
+        self.fsEditButton = _button(EDIT_REGIONS_TEXT, role="secondary")
+        self.fsEditButton.toolTip = self.editRegionsButton.toolTip if hasattr(self, "editRegionsButton") else ""
+        self.fsRerunButton = _button("Run FastSurfer again", role="secondary")
+        self.fsRerunButton.toolTip = ("Segment the T1 again (the labels kept in the scene are replaced), then make the "
+                                      "regions")
+        buttons.addWidget(self.fsEditButton)
+        buttons.addWidget(self.fsRerunButton)
+        form.addRow(buttons)
+        self.fsLabel = qt.QLabel()
+        self.fsLabel.wordWrap = True
+        form.addRow(self.fsLabel)
+        self.fsVolumeTable = qt.QTableWidget(0, 2)
+        self.fsVolumeTable.setHorizontalHeaderLabels(["Structure", "Volume (mL)"])
+        self.fsVolumeTable.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
+        self.fsVolumeTable.verticalHeader().visible = False
+        self.fsVolumeTable.horizontalHeader().setStretchLastSection(True)
+        self.fsVolumeTable.setMinimumHeight(180)
+        self.fsVolumeTable.toolTip = ("Volumes of the structures in the patient's T1 as FastSurfer drew them (before "
+                                      "the cortex growth; the reference: its structures before the erosion)")
+        self.fsVolumeTable.visible = False
+        form.addRow(self.fsVolumeTable)
+        note = qt.QLabel("FastSurferVINN (Henschel et al., NeuroImage 2020 and 2022; DKT protocol, Klein &amp; "
+                         "Tourville 2012), run by the DeepNeuroSeg extension (an unofficial port). For research; not "
+                         "for clinical decisions on its own.")
+        note.wordWrap = True
+        note.setStyleSheet("color: #7d868d")
+        form.addRow(note)
+        layout.addWidget(box)
+        self.fsRunButton.connect("clicked()", self.onLoadRegions)
+        self.fsRerunButton.connect("clicked()", lambda: self.onLoadFastSurferRegions(True, rerun=True))
+        self.fsEditButton.connect("clicked()", self.onEditRegions)
+
+    def _applyFastSurferLock(self):
+        """The growth target only with a growth (the database mixin locks the settings to a database's)."""
+        if hasattr(self, "fsGrowIntoCombo"):
+            self.fsGrowIntoCombo.enabled = self.fsGrowSpin.enabled and self.fsGrowSpin.value > 0
+
+    def _imageRegisteredToAnatomy(self):
+        return self.logic.petInAnatomySpace(self._regionImage(), self._regionAnatomy())
+
+    def _fastSurferLabels(self, t1):
+        """The FastSurfer labels of the T1 kept in the scene (None when there are none for it)."""
+        node = self.node(FASTSURFER_LABELS_ROLE)
+        if node is None or t1 is None or not slicer.mrmlScene.IsNodePresent(node):
+            return None
+        return node if node.GetAttribute(FASTSURFER_SOURCE_ATTRIBUTE) == t1.GetID() else None
+
+    def _updateFastSurferBox(self):
+        image, t1 = self._regionImage(), self._regionAnatomy()
+        lines = []
+        if t1 is not None:
+            lines.append(f"T1: '{t1.GetName()}'.")
+            if image is not None and not self._imageRegisteredToAnatomy():
+                lines.append("<span style='color:#c0392b'>The image is not registered to the T1 (CT/MR step): the "
+                             "regions lie on the PET only when the two were acquired together (PET/MR).</span>")
+        labels = self._fastSurferLabels(t1)
+        if labels is not None:
+            seconds, device = (labels.GetAttribute(NEURO_PREFIX + "FastSurferSeconds") or "",
+                               labels.GetAttribute(NEURO_PREFIX + "FastSurferDevice") or "")
+            lines.append(f"The FastSurfer labels of this T1 are in the scene ('{labels.GetName()}'"
+                         + (f", {seconds} s on {device}" if seconds and device else "")
+                         + "): the regions are made from them.")
+        elif t1 is not None:
+            lines.append("FastSurfer runs on the T1 when the regions are made: about a minute on a CUDA GPU, several "
+                         "minutes on the CPU (the network weights, about 67 MB, are downloaded once).")
+        segmentation = self.node("Segmentation")
+        if segmentation is not None and self.logic.regionMethodOf(segmentation) == fsr.FASTSURFER:
+            lines.append(f"Loaded: '{segmentation.GetName()}'.")
+            if not getattr(self, "_fsTargetInitialized", False):
+                self._fsTargetInitialized = True
+                self.fsTargetSelector.setCurrentNode(segmentation)
+            if self.logic.regionsEdited(segmentation):
+                lines.append("<b>The regions were edited by hand</b> (Segment Editor): the later steps take them as "
+                             "they are.")
+        else:
+            segmentation = None
+        self.fsInfo.text = " ".join(lines)
+        ready = image is not None and t1 is not None
+        self.fsRunButton.enabled = ready
+        self.fsRerunButton.enabled = ready and labels is not None
+        self.fsEditButton.enabled = ready
+        self._applyFastSurferLock()
+        self._fillFastSurferVolumes(segmentation)
+
+    def _fillFastSurferVolumes(self, segmentation):
+        volumes = self.logic.fastSurferVolumes(segmentation)
+        key = (segmentation.GetID() if segmentation is not None else None, len(volumes),
+               self.logic.regionsEditCount(segmentation))
+        if getattr(self, "_fsVolumesKey", None) == key:
+            return
+        self._fsVolumesKey = key
+        table = self.fsVolumeTable
+        table.visible = bool(volumes)
+        rows = sorted(volumes.items(), key=lambda item: item[0].lower())
+        table.setRowCount(len(rows))
+        for row, (name, ml) in enumerate(rows):
+            table.setItem(row, 0, qt.QTableWidgetItem(name))
+            item = qt.QTableWidgetItem(f"{ml:.2f}")
+            item.setTextAlignment(qt.Qt.AlignRight | qt.Qt.AlignVCenter)
+            table.setItem(row, 1, item)
+        table.resizeColumnsToContents()
+
+    def _fastSurferArguments(self):
+        """Keyword arguments of logic.loadFastSurferRegions() from the page."""
+        return {"referenceName": self.fsReferenceCombo.currentText or fsr.DEFAULT_REFERENCE,
+                "cortexGrowMm": float(self.fsGrowSpin.value),
+                "growInto": self.fsGrowIntoCombo.currentData or fsr.DEFAULT_GROW_INTO,
+                "erodeReferenceMm": float(self.fsErodeSpin.value),
+                "target": self.fsTargetSelector.currentNode()}
+
+    def _ensureTorchAndWeights(self, segLogic):
+        """PyTorch installed and the weights downloaded (asked); False when not."""
+        if not segLogic.torchAvailable():
+            if slicer.util.confirmOkCancelDisplay(
+                    "FastSurfer needs PyTorch, which is not installed.\n\nInstall it in the PyTorch Utils module "
+                    "(PyTorch extension; pick the CUDA version of your NVIDIA GPU, or CPU only), then restart "
+                    "Slicer.\n\nOpen PyTorch Utils now?", windowTitle="FastSurfer"):
+                try:
+                    slicer.util.selectModule("PyTorchUtils")
+                except Exception:       # noqa: BLE001
+                    slicer.util.errorDisplay("The PyTorch Utils module was not found: install the 'PyTorch' "
+                                             "extension from the Extensions Manager and restart Slicer.")
+            return False
+        if not segLogic.weightsMissing():
+            return True
+        if not slicer.util.confirmOkCancelDisplay(
+                f"The FastSurferVINN network weights ({segLogic.weightsSizeMb():.0f} MB) are downloaded once from "
+                f"FastSurfer's hosts to\n{segLogic.weightsFolder()}\n\nDownload now?", windowTitle="FastSurfer"):
+            return False
+        dialog = qt.QProgressDialog("Downloading the FastSurfer weights ...", "Cancel", 0, 1000,
+                                    slicer.util.mainWindow())
+        dialog.setWindowModality(qt.Qt.WindowModal)
+        dialog.minimumDuration = 0
+        dialog.show()
+
+        def progress(done, total, name):
+            dialog.setValue(int(1000 * done / max(total, 1)))
+            dialog.setLabelText(f"Downloading {name} ({done / 1e6:.0f} / {total / 1e6:.0f} MB) ...")
+            slicer.app.processEvents()
+            return not dialog.wasCanceled
+
+        try:
+            segLogic.downloadWeights(progress)
+            return True
+        except Exception as error:      # noqa: BLE001 - cancelled or failed: shown
+            if type(error).__name__ != "Cancelled":
+                slicer.util.errorDisplay(f"The download of the FastSurfer weights failed:\n{error}")
+            return False
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
+    def runFastSurfer(self, t1, rerun=False):
+        """The FastSurfer labels of the T1: those kept in the scene, else (or rerun) FastSurfer run now (asks for
+        PyTorch and the weights). None when not made."""
+        labels = self._fastSurferLabels(t1)
+        if labels is not None and not rerun:
+            return labels
+        module = fsr.segModule()
+        segLogic = module.DeepNeuroSegLogic()
+        errors, warnings = segLogic.checkInput(t1)
+        if errors:
+            slicer.util.errorDisplay("\n".join(errors), windowTitle="FastSurfer")
+            return None
+        if warnings and not slicer.util.confirmOkCancelDisplay("\n".join(warnings) + "\n\nRun FastSurfer anyway?",
+                                                               windowTitle="FastSurfer"):
+            return None
+        if not self._ensureTorchAndWeights(segLogic):
+            return None
+        dialog = qt.QProgressDialog("FastSurfer ...", "Cancel", 0, 1000, slicer.util.mainWindow())
+        dialog.setWindowTitle("FastSurfer")
+        dialog.setWindowModality(qt.Qt.WindowModal)
+        dialog.minimumDuration = 0
+        dialog.show()
+        slicer.app.processEvents()
+
+        def progress(fraction, text):
+            dialog.setValue(int(1000 * max(0.0, min(1.0, fraction))))
+            dialog.setLabelText(f"FastSurfer: {text}")
+            slicer.app.processEvents()
+
+        try:
+            result = segLogic.runLabels(t1, device=self.fsDeviceCombo.currentData or "auto", progress=progress,
+                                        cancel=lambda: dialog.wasCanceled)
+        except Exception as error:      # noqa: BLE001 - shown
+            if isinstance(error, module.Cancelled):
+                return None
+            logging.exception("Neuro: FastSurfer failed")
+            message = str(error)
+            if "out of memory" in message.lower():
+                message += "\n\nTry 'Run on: CPU'."
+            slicer.util.errorDisplay(f"FastSurfer failed:\n{message}", windowTitle="FastSurfer")
+            return None
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+        import time as _time
+        started = _time.perf_counter()
+        node = self.logic.fastSurferLabelsNode(t1, result, self.node(FASTSURFER_LABELS_ROLE) if rerun else None)
+        logging.info(f"Neuro timing: FastSurfer labels node made in {_time.perf_counter() - started:.1f} s")
+        display = node.GetDisplayNode()
+        if display is not None:
+            display.SetVisibility(False)
+        self.setNode(FASTSURFER_LABELS_ROLE, node)
+        logging.info(f"Neuro: FastSurfer on '{t1.GetName()}' in {result.get('seconds', 0):.0f} s on "
+                     f"{result.get('device')}")
+        return node
+
+    def onLoadFastSurferRegions(self, moveOn=True, rerun=False):
+        """The FastSurfer regions of the patient's T1 (FastSurfer run when its labels are not in the scene yet) into
+        the output segmentation; moveOn: the next step shown. Returns the segmentation (None when not made)."""
+        image, t1 = self._regionImage(), self._regionAnatomy()
+        if image is None or t1 is None:
+            return None
+        problem = self._fastSurferProblem()
+        if problem:
+            slicer.util.errorDisplay(problem, windowTitle="Regions")
+            return None
+        if not self._imageRegisteredToAnatomy() and not slicer.util.confirmOkCancelDisplay(
+                f"The image is not registered to '{t1.GetName()}' (CT/MR step), so the FastSurfer regions lie on the "
+                "PET only if the two were acquired together (PET/MR). Make the regions anyway?",
+                windowTitle="Regions"):
+            return None
+        timer = _StageTimer("FastSurfer regions step")
+        labels = self.runFastSurfer(t1, rerun=rerun)
+        timer.mark("FastSurfer (or its labels found)")
+        if labels is None:
+            return None
+        slicer.app.processEvents()          # what the closed progress dialog left (timed apart)
+        timer.mark("events after FastSurfer")
+        self._watchRegionEdits(None)        # loading writes the segments: not an edit
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            segmentation, referenceId, _ = self.logic.loadFastSurferRegions(labels, **self._fastSurferArguments())
+        except Exception as error:
+            logging.exception("Neuro: could not make the FastSurfer regions")
+            slicer.util.errorDisplay(f"Could not make the FastSurfer regions:\n{error}", windowTitle="Regions")
+            return None
+        finally:
+            qt.QApplication.restoreOverrideCursor()
+        timer.mark("regions made")
+        segmentation = self._regionsLoaded(segmentation, referenceId, False, self.fsTargetSelector, self.fsLabel)
+        timer.mark("regions taken")
+        try:
+            slicer.util.setSliceViewerLayers(background=t1, foreground=self.volume(), foregroundOpacity=0.4)
+        except Exception:       # noqa: BLE001 - only the views
+            logging.debug("Neuro: could not show the T1 with the PET", exc_info=True)
+        self._fsVolumesKey = None
+        self.refresh()
+        slicer.app.processEvents()
+        timer.mark("views + refresh + events")
+        if moveOn:
+            self.showStep(self.STEP_AFTER_REGIONS)
+            timer.mark("next step opened")
+            slicer.app.processEvents()
+            timer.mark("its events")
+        timer.done()
+        return segmentation
+
+    # --- regions edited by hand -------------------------------------------------------------------------
+    def onEditRegions(self):
+        """Load regions and edit: the regions loaded as by Load regions (the database's, when locked to one: only for
+        this patient, the database is not changed), then the Segment Editor on them with the normalized CT / MR (else
+        the summed PET) as the source and the PET over it."""
+        segmentation = self.node("Segmentation")
+        if segmentation is not None and self.logic.regionsEdited(segmentation):
+            answer = qt.QMessageBox.question(
+                slicer.util.mainWindow(), "Regions",
+                f"'{segmentation.GetName()}' was already edited by hand. Edit it further (Yes) or load the regions "
+                "again from the atlas and start over (No)?",
+                qt.QMessageBox.Yes | qt.QMessageBox.No | qt.QMessageBox.Cancel, qt.QMessageBox.Yes)
+            if answer == qt.QMessageBox.Cancel:
+                return
+            if answer == qt.QMessageBox.No:
+                segmentation = None
+        if segmentation is None or not self.logic.regionsEdited(segmentation):
+            segmentation = self.onLoadRegions(moveOn=False)
+        if segmentation is None:
+            return
+        self._watchRegionEdits(segmentation)
+        pet = self.volume()
+        # FastSurfer regions lie on the patient's T1 (not normalized)
+        anatomy = self._regionAnatomy() if self.isFastSurfer() else self.node("NormalizedAnatomy")
+        if anatomy is not None and not slicer.mrmlScene.IsNodePresent(anatomy):
+            anatomy = None
+        source = anatomy or pet
+        try:
+            slicer.util.setSliceViewerLayers(background=source, foreground=pet if anatomy is not None else None,
+                                             foregroundOpacity=0.4 if anatomy is not None else 0.0, fit=True)
+        except Exception:
+            logging.debug("Neuro: could not set the views for the Segment Editor", exc_info=True)
+        display = segmentation.GetDisplayNode()
+        if display is not None:
+            display.SetVisibility(True)
+            display.SetOpacity2DFill(0.25)
+        slicer.util.selectModule("SegmentEditor")
+        try:
+            editor = slicer.modules.segmenteditor.widgetRepresentation().self().editor
+            editor.setSegmentationNode(segmentation)
+            if source is not None:
+                setter = getattr(editor, "setSourceVolumeNode", None) or getattr(editor, "setMasterVolumeNode")
+                setter(source)
+            referenceId = self._parameter().GetParameter(NEURO_PREFIX + "ReferenceSegment")
+            if referenceId and segmentation.GetSegmentation().GetSegment(referenceId) is not None:
+                editor.setCurrentSegmentID(referenceId)
+        except Exception:
+            logging.exception("Neuro: could not set up the Segment Editor")
+        slicer.util.showStatusMessage(
+            f"Edit the regions of '{segmentation.GetName()}' (the reference region too), then go back to the "
+            f"{self.MODULE_NAME} module: the later steps take the edited regions.", 15000)
+
+    def _watchRegionEdits(self, segmentation):
+        """Marks segmentation as edited by hand when one of its segments changes (None: no segmentation watched)."""
+        old = getattr(self, "_editWatched", None)
+        if old is not None:
+            for event in self._regionEditEvents():
+                self.removeObserver(old, event, self._onRegionsEdited)
+        self._editWatched = None
+        self._editWatchedNode = None
+        if segmentation is None:
+            return
+        watched = segmentation.GetSegmentation()
+        for event in self._regionEditEvents():
+            self.addObserver(watched, event, self._onRegionsEdited)
+        self._editWatched = watched
+        self._editWatchedNode = segmentation
+
+    @staticmethod
+    def _regionEditEvents():
+        """The segmentation events of an edit: painted (the source representation changed), segment added or
+        removed (as the Modeling panel reads its curves again; renamed / recolored is not an edit)."""
+        events = []
+        for name in ("SourceRepresentationModified", "MasterRepresentationModified", "SegmentAdded",
+                     "SegmentRemoved"):
+            event = getattr(slicer.vtkSegmentation, name, None)
+            if event is not None and event not in events:
+                events.append(event)
+        return events
+
+    def _onRegionsEdited(self, caller, event):
+        segmentation = getattr(self, "_editWatchedNode", None)
+        if segmentation is None or not slicer.mrmlScene.IsNodePresent(segmentation):
+            return
+        first = not self.logic.regionsEdited(segmentation)
+        segmentation.SetAttribute(REGIONS_EDITED_ATTRIBUTE, "1")
+        segmentation.SetAttribute(REGIONS_EDIT_COUNT_ATTRIBUTE, str(self.logic.regionsEditCount(segmentation) + 1))
+        segmentation.SetAttribute(REGIONS_EDIT_TIME_ATTRIBUTE, normaldb.now())
+        if first:
+            logging.info(f"Neuro: '{segmentation.GetName()}' edited by hand: the later steps take it as it is")
 
     def _regionsArguments(self):
         """Keyword arguments of logic.loadAtlasRegions() from the page."""
@@ -3860,6 +4717,47 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             except Exception:
                 logging.warning("Neuro: could not set the CT/MR registration to rigid only", exc_info=True)
 
+    def _setRegWorkflowDefaults(self, widget, on):
+        """The CT/MR registration step's own defaults in the embedded PET4D panel (Burak 2026-12-16): initialization
+        by the centres of mass and fusion opacity REG_FUSION_OPACITY. Entering sets the workflow's values (those
+        picked in the step last time, else the defaults); leaving keeps what was picked and puts the standalone
+        module's values back. The layout's lower row sagittal in the step (the brain), coronal again outside it."""
+        try:
+            if on and hasattr(widget, "setViewRows"):
+                widget.setViewRows(reg.SAGITTAL_ROWS)
+            elif not on and hasattr(widget, "viewRows"):
+                widget.viewRows = None      # the next standalone layout: axial + coronal (no reopening here)
+        except Exception:
+            logging.warning("Neuro: could not set the CT/MR registration rows", exc_info=True)
+        try:
+            combo = getattr(widget, "initializationCombo", None)
+            slider = getattr(widget, "opacitySlider", None)
+            if on:
+                kept = getattr(self, "_regWorkflowValues", None) or {}
+                self._regStandaloneValues = {
+                    "init": combo.currentIndex if combo is not None else None,
+                    "opacity": float(slider.value) if slider is not None else None}
+                if combo is not None:
+                    index = combo.findData(kept.get("init", REG_INITIALIZATION))
+                    if index >= 0:
+                        combo.setCurrentIndex(index)
+                if slider is not None:
+                    slider.value = float(kept.get("opacity", REG_FUSION_OPACITY))
+                return
+            standalone = getattr(self, "_regStandaloneValues", None)
+            if standalone is None:
+                return
+            self._regWorkflowValues = {
+                "init": combo.currentData if combo is not None else REG_INITIALIZATION,
+                "opacity": float(slider.value) if slider is not None else REG_FUSION_OPACITY}
+            if combo is not None and standalone.get("init") is not None:
+                combo.setCurrentIndex(standalone["init"])
+            if slider is not None and standalone.get("opacity") is not None:
+                slider.value = standalone["opacity"]
+            self._regStandaloneValues = None
+        except Exception:
+            logging.warning("Neuro: could not set the CT/MR registration defaults", exc_info=True)
+
     def stepWidget(self, key):
         panel = self.embedded.get(key)
         if panel is None:
@@ -3874,6 +4772,7 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             widget = self.stepWidget(key)
             if key == STEP_REG and method == "enter":
                 self._setRegRigidOnly(widget, True)
+                self._setRegWorkflowDefaults(widget, True)
             function = getattr(widget, method, None)
             if callable(function):
                 try:
@@ -3882,11 +4781,18 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     logging.warning(f"Neuro: {method}() of step {key} failed", exc_info=True)
             if key == STEP_REG and method == "exit":
                 self._setRegRigidOnly(widget, False)
+                self._setRegWorkflowDefaults(widget, False)
         elif key == STEP_NORM and method == "exit":
             self._closeNormSession()
+        elif key == STEP_NORM and method == "enter" and self.isFastSurfer():
+            pass                        # FastSurfer: no normalization (the page picks the database only)
         elif key == STEP_NORM and method == "enter" and self.normResult is not None:
             self._openNormSession()
         elif key == STEP_NORM and method == "enter":
+            try:
+                self._onNormPageEnter()
+            except Exception:
+                logging.warning("Neuro: the normal database's settings were not put on the page", exc_info=True)
             self._syncNormImage()
             self._showNormInput()
 
@@ -4083,6 +4989,12 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                   STEP_REGIONS: "Normalize the image first (Normalization step).",
                   STEP_MODEL: "Load the regions first (Regions step)."}
 
+    def _stepNeed(self, key):
+        """What step key needs first (its tooltip while it cannot be opened)."""
+        if key == STEP_REGIONS and self.pickedRegionMethod() == fsr.FASTSURFER:
+            return "Pick the image and the patient's T1 MR in step 1 (Data) first."
+        return self.STEP_NEEDS.get(key)
+
     def stepAllowed(self, key, states=None):
         """Whether step key can be opened: the data step and the shown step always, another step once the steps it
         needs are done (its state is not 'waiting'): an image for the CT/MR registration (with a CT / MR) and the
@@ -4122,6 +5034,9 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         segmentation = self.node("Segmentation")
         states[STEP_REGIONS] = (STATE_DONE if segmentation is not None else
                                 STATE_READY if normalized else STATE_WAITING)
+        if self.isFastSurfer():     # the regions from the T1: no normalization needed (the page picks the database)
+            states[STEP_REGIONS] = (STATE_DONE if segmentation is not None else
+                                    STATE_READY if sequence is not None else STATE_WAITING)
         states[STEP_MODEL] = STATE_READY if segmentation is not None else STATE_WAITING
         return states
 
@@ -4170,7 +5085,7 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             allowed = self.stepAllowed(key, states)
             button.enabled = allowed
             tip = button.property("stepTip") or f"{number}. {title}: {explanation}"
-            need = self.STEP_NEEDS.get(key)
+            need = self._stepNeed(key)
             button.toolTip = tip if allowed or not need else f"{tip}\n{need}"
             if key == self.current:
                 self.titleLabel.text = f"<b>{number}. {title}</b> - {explanation}"
@@ -4179,11 +5094,12 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.nextButton.enabled = following is not None
         keys = [k for k, _, _, _ in self.STEPS]
         later = [k for k in keys[keys.index(self.current) + 1:] if not self._skipStep(k)]
-        need = self.STEP_NEEDS.get(later[0]) if later and following is None else None
+        need = self._stepNeed(later[0]) if later and following is None else None
         self.nextButton.toolTip = need or ""
         if self.current == STEP_DATA:
             self._updateDataInfo()
         self._updateNormButtons()
+        self._syncNormPageForMethod()
         self._updateRegionsPage()
 
     # --- module ------------------------------------------------------------------------------------
@@ -4217,6 +5133,7 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 logging.debug("Neuro: the toolbar is gone", exc_info=True)
         self._closeNormSession()
         self.refreshTimer.stop()
+        self._editWatched = self._editWatchedNode = None
         self.removeObservers()
         for panel in self.embedded.values():   # the panels belong to their modules
             try:
@@ -4241,8 +5158,18 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._closeNormSession()
         self.normResult = None
         self.normUndo = None
+        # the next patient: the method, template and brain mask follow its data (and the database) again
+        self._methodChosen = False
+        self._templateChosen = False
+        self._defaultsForCt = None
+        if hasattr(self, "_resetDatabaseChoice"):
+            self._resetDatabaseChoice()
         if hasattr(self, "normLabel"):
             self.normLabel.text = "Not normalized yet."
+        self._fsTargetInitialized = False
+        self._fsVolumesKey = None
+        if hasattr(self, "fsLabel"):
+            self.fsLabel.text = ""
 
     def onSceneClosed(self, caller, event):
         """The scene is empty: show the Data step (onSceneClose has left the previous step)."""
@@ -4252,6 +5179,24 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             logging.exception("Neuro: could not show the Data step after scene close")
         self._refreshLater()
         qt.QTimer.singleShot(0, NeuroWorkflowWidget._leaveDualReviewLayout)
+        qt.QTimer.singleShot(500, NeuroWorkflowWidget._releaseMemory)
+
+    @staticmethod
+    def _releaseMemory():
+        """After a closed scene (Burak 2026-12-16: RAM stays high): Python's reference cycles (VTK observers,
+        closures) collected now instead of at some later allocation, and PyTorch's cached GPU blocks (FastSurfer)
+        given back. Memory the C heap keeps for reuse is not returned to Windows; Testing/memcheck_slicer.py lists
+        what Python still holds."""
+        import gc
+        import sys
+        try:
+            collected = gc.collect()
+            torch = sys.modules.get("torch")
+            if torch is not None and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            logging.info(f"Neuro: scene closed, garbage collected ({collected} objects)")
+        except Exception:       # noqa: BLE001 - only housekeeping
+            logging.warning("Neuro: garbage collection after scene close failed", exc_info=True)
 
     @staticmethod
     def _leaveDualReviewLayout():
@@ -4325,6 +5270,11 @@ class NeuroWorkflowWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._adoptSceneNodes()
         except Exception:
             logging.exception("Neuro: could not take back the nodes of the scene")
+        try:       # regions edited by hand (kept with the scene): further edits marked too
+            segmentation = self.node("Segmentation")
+            self._watchRegionEdits(segmentation if self.logic.regionsEdited(segmentation) else None)
+        except Exception:
+            logging.debug("Neuro: could not watch the edited regions", exc_info=True)
         self.selectInputs()
         states = self.stepStates()
         if step not in keys or (step != STEP_DATA and states.get(step) == STATE_WAITING):

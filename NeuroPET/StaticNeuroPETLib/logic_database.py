@@ -13,9 +13,11 @@ import numpy as np
 import slicer
 
 from DICOMGatedDynamicPETLib import resampling
-from NeuroWorkflowLib.base import NeuroWorkflowLogic, NEURO_PREFIX, _ijkToRas, _vtkMatrix
+from NeuroWorkflowLib.base import (NeuroWorkflowLogic, NEURO_PREFIX, SEGMENT_VOLUMES_ATTRIBUTE, _ijkToRas,
+                                   _vtkMatrix)
 from NeuroWorkflowLib.database import DatabaseFolderLogicMixin
 from NeuroPETLib import neuro, normaldb, neuroreview as nr, staticneuro as sn
+from NeuroPETLib import fastsurfer as fsr
 
 
 class DatabaseLogicMixin(DatabaseFolderLogicMixin):
@@ -123,6 +125,58 @@ class DatabaseLogicMixin(DatabaseFolderLogicMixin):
                     os.remove(os.path.join(folder, previous))
         normaldb.addSubject(folder, row, normalization, replace)
         logging.info(f"Static Neuro: '{subjectId}' added to {folder} (reference mean {mean:.4g})")
+        return row
+
+    def addFastSurferSubject(self, folder, header, volume, subjectId, age, sex, segmentation, segmentId,
+                             referenceName="", volumes=None, replace=False, anatomy=None, contrast=fsr.CONTRAST,
+                             placement=None):
+        """Add a patient to a FastSurfer database (Burak 2026-12-16): no maps on a database grid. Stored in
+        subjects/<id>/: the regional values of the image in the patient's space (the FastSurfer regions of
+        segmentation; SUV mean and the SUVR to the reference segment segmentId; <id>_regional_values.csv), the
+        structure volumes (volumes {name: mL}; <id>_volumes.csv), the regions (regions_fastsurfer.seg.nrrd), the image
+        (native) and the T1 (anatomy, optional, with placement). Returns the row written into subjects.csv."""
+        if not fsr.isFastSurfer(header):
+            raise ValueError(f"'{header.get('name')}' is not a FastSurfer database.")
+        subjectId = normaldb.checkSubjectId(folder, subjectId, replace)
+        values = np.array(slicer.util.arrayFromVolume(volume), dtype=np.float32)
+        reference = slicer.util.arrayFromSegmentBinaryLabelmap(segmentation, segmentId, volume)
+        if reference is None or not np.any(reference):
+            raise ValueError("The reference segment is empty.")
+        ratio, mean = sn.ratioMap(values, np.asarray(reference) > 0)
+        masks = self.segmentMasks(segmentation, volume)
+        suv, suvr = nr.regionMeans(values, masks), nr.regionMeans(ratio, masks)
+        segmentVolumes = fsr.readVolumesJson(segmentation.GetAttribute(SEGMENT_VOLUMES_ATTRIBUTE))
+        os.makedirs(os.path.join(folder, normaldb.subjectDir(subjectId)), exist_ok=True)
+        valuesFile = normaldb.regionValuesFileName(subjectId)
+        normaldb.writeText(os.path.join(folder, valuesFile),
+                           fsr.regionValuesCsv(suv, suvr, segmentVolumes, order=list(masks)))
+        volumesFile = ""
+        if volumes:
+            volumesFile = normaldb.volumesFileName(subjectId)
+            normaldb.writeText(os.path.join(folder, volumesFile), fsr.volumesCsv(volumes))
+        regionsFile = normaldb.fastSurferRegionsFileName(subjectId)
+        if not slicer.util.saveNode(segmentation, os.path.join(folder, regionsFile)):
+            raise RuntimeError(f"Could not write {regionsFile}")
+        attributes = self.attributes(volume)
+        scanDate = self.dicomValues(volume, ("0008,0020",))["0008,0020"] or ""
+        if len(scanDate) == 8 and scanDate.isdigit():
+            scanDate = f"{scanDate[:4]}-{scanDate[4:6]}-{scanDate[6:]}"
+        source = attributes.get(sn.IMPORTED_ATTRIBUTE) or volume.GetName()
+        row = {"id": subjectId, "age": "" if age is None else f"{age:g}", "sex": sex or "", "scanDate": scanDate,
+               "suvFile": "", "suvrFile": "", "referenceMean": f"{mean:.6g}", "reference": referenceName or "",
+               "normalization": "", "source": source, "regionsFile": regionsFile,
+               "regionsEdited": "1" if self.regionsEdited(segmentation) else "",
+               "referenceVolumeMl": "" if segmentVolumes.get(referenceName) is None
+               else f"{float(segmentVolumes[referenceName]):.4g}",
+               "volumesFile": volumesFile, "regionValuesFile": valuesFile,
+               "nativeFile": self.storeNative(folder, subjectId, volume, source)}
+        if anatomy is not None:
+            row.update(anatomy=contrast or fsr.CONTRAST,
+                       anatomyNativeFile=self.storeAnatomy(folder, subjectId, anatomy, contrast or fsr.CONTRAST, "",
+                                                           placement))
+        normaldb.addSubject(folder, row, None, replace)
+        logging.info(f"Static Neuro: '{subjectId}' added to the FastSurfer database {folder} (reference mean "
+                     f"{mean:.4g})")
         return row
 
     @staticmethod
@@ -308,9 +362,25 @@ class DatabaseLogicMixin(DatabaseFolderLogicMixin):
         segmentation (the optic chiasm left out with dropped)."""
         masks = {}
         shape = tuple(reversed(gridNode.GetImageData().GetDimensions()))
+        names = {}
         for segmentId in self.segmentIds(segmentation):
             name = segmentation.GetSegmentation().GetSegment(segmentId).GetName()
             if dropped and nr.isDroppedSegment(name):
+                continue
+            names[segmentId] = name
+        try:
+            # one export per labelmap layer (PET4D segmasks; Burak 2026-12-16: one per segment resampled the whole
+            # layer every time, minutes for the ~100 FastSurfer regions on the T1 grid)
+            from DICOMGatedDynamicPETLib import segmasks
+            indexes = segmasks.segmentIndexes(segmentation, gridNode, list(names))
+        except ImportError:
+            indexes = None
+        size = int(np.prod(shape))
+        for segmentId, name in names.items():
+            if indexes is not None:
+                flat = np.zeros(size, dtype=bool)
+                flat[indexes.get(segmentId, [])] = True
+                masks[name] = nr.RegionMask.fromArray(flat.reshape(shape))
                 continue
             array = slicer.util.arrayFromSegmentBinaryLabelmap(segmentation, segmentId, gridNode)
             masks[name] = nr.RegionMask.fromArray(np.asarray(array) > 0) if array is not None else \

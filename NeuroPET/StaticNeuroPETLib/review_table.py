@@ -17,6 +17,8 @@ from NeuroPETLib import normaldb, neuroreview as nr
 
 from StaticNeuroPETLib.constants import REVIEW_FLASH_MS
 
+VOLUME_COLUMN = "Volume (mL)"       # FastSurfer regions (as the Modeling table of the Dynamic module)
+
 
 class ReviewTableMixin:
     """The review table methods of StaticNeuroPETWidget."""
@@ -44,6 +46,9 @@ class ReviewTableMixin:
                    + ([units or "SUVR"] if compared else []))
         if scored:
             columns += ["Normal (mean ± SD)"]
+        volumes = result.get("volumes") or {}       # FastSurfer regions: the structure volumes (mL)
+        if volumes:
+            columns += [VOLUME_COLUMN]
         table = vtk.vtkTable()
         arrays = []
         for name in columns:
@@ -77,6 +82,10 @@ class ReviewTableMixin:
                     normal = f"{float(mean):.{decimals}f} ± {float(sd):.{decimals}f}"
                 cells.append(normal)
                 numbers.append(normal or None)
+            if volumes:
+                volume = volumes.get(name)
+                cells.append("" if volume is None else f"{float(volume):.2f}")
+                numbers.append(None if volume is None else round(float(volume), 2))
             for array, cell in zip(arrays, cells):
                 array.InsertNextValue(cell)
             cellRows.append(numbers)
@@ -304,5 +313,5 @@ class ReviewTableMixin:
         for segmentId, visible in saved.items():
             display.SetSegmentVisibility(segmentId, visible)
         if self._segmentationDisplay is not None and self._segmentationDisplay[0] is display:
-            self._showOutlines(display, bool(self.outlineCheck.checked))
+            self._showOutlines(display)
         display.EndModify(wasModifying)

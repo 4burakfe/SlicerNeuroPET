@@ -20,6 +20,7 @@ from NeuroWorkflowLib.base import (METHOD_ANATOMY, METHOD_PET, METHOD_PET_TEMPLA
                                    NORMALIZATION_STEPS, NORMALIZATION_WORKING_MM, PET_TEMPLATE_ATTRIBUTE, _ijkToRas,
                                    _vtkMatrix, iterativeChainSettings, applyNormDetails)
 from NeuroPETLib import neuro, normaldb, staticneuro as sn, templatebuild as tb
+from NeuroPETLib import fastsurfer as fsr
 
 from StaticNeuroPETLib.constants import BATCH_PET_FALLBACK, BATCH_SKIP, NORMALIZATION_ATTRIBUTE, TEMPLATE_KEY_ATTRIBUTE
 from StaticNeuroPETLib.helpers import _fmt
@@ -146,6 +147,9 @@ class BatchLogicMixin:
         header = normaldb.readHeader(folder)
         if header.get("kind") != normaldb.USER_DEFINED:
             raise ValueError("Subjects can be added to user defined databases only.")
+        if fsr.isFastSurfer(header):
+            raise ValueError(f"'{header['name']}' is a FastSurfer database: its subjects are added one by one from "
+                             "the Review step for now (the batch with FastSurfer comes later).")
         atlas = atlas or neuro.atlasFiles(header.get("space"))      # the volumes of the database's space
         gridPath = sn.referenceMaskPath(folder, header)
         if not gridPath:

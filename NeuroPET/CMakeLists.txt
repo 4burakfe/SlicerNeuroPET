@@ -15,6 +15,7 @@ set(NEURO_LIB_SCRIPTS
   NeuroPETLib/dbdownload.py
   NeuroPETLib/dbfilter.py
   NeuroPETLib/dynamicneuro.py
+  NeuroPETLib/fastsurfer.py
   NeuroPETLib/neuro.py
   NeuroPETLib/neuroreport.py
   NeuroPETLib/neuroreview.py
@@ -37,6 +38,7 @@ set(NEURO_WORKFLOW_LIB_SCRIPTS
   NeuroWorkflowLib/database.py
   NeuroWorkflowLib/scenestate.py
   NeuroWorkflowLib/steplist.py
+  NeuroWorkflowLib/brainreg.py
   )
 
 slicerMacroBuildScriptedModule(

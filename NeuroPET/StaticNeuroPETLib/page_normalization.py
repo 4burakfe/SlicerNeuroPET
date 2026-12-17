@@ -63,11 +63,9 @@ class NormalizationPageMixin(NormalizationDatabaseMixin):
         """The MR when the study has one (a CT when the database has a mean CT), else the PET/SPECT (to the synthetic
         PET, or to the database's template when its settings say so); until the method is picked by hand."""
         self._updateMethodItems()
-        if getattr(self, "_methodChosen", False) or not hasattr(self, "methodCombo") or self.normResult is not None:
-            return
-        wanted = METHOD_ANATOMY if self._anatomyMethodFits() else METHOD_PET
-        if self.methodCombo.currentData != wanted:
-            self.methodCombo.setCurrentIndex(self.methodCombo.findData(wanted))
+        # the picked database's settings first (once per database and CT/MR; Burak 2026-12-17: Static never took
+        # them here), then the data's default for what it leaves open (NeuroWorkflowWidget._defaultMethod)
+        NormalizationDatabaseMixin._defaultMethod(self)
 
     @staticmethod
     def _normHardenText(volume, template, method):

@@ -22,14 +22,17 @@ review page with the 'Parametric maps' box on top.
 
 import json
 import logging
+import os
 
+import numpy as np
 import qt
 import slicer
 
-from NeuroWorkflowLib.base import NEURO_PREFIX, _button
+from NeuroWorkflowLib.base import NEURO_PREFIX, REGIONS_EDIT_COUNT_ATTRIBUTE, _button
 from NeuroWorkflowLib.database import NORMALIZATION_ATTRIBUTE, WARNING_STYLE
 from NeuroWorkflowLib.dynamicdb import seriesSmoothingOf
 from NeuroPETLib import credits, dynamicneuro as dn, neuro, neuroreview as nr, normaldb, staticneuro as sn
+from NeuroPETLib import fastsurfer as fsr
 
 KM_PREFIX = "DynamicPET.Modeling."              # the PET4D Modeling module's attributes of its maps and tables
 COMPARE_MAP_ATTRIBUTE = NEURO_PREFIX + "CompareMap"     # a map the Review/Compare step made ("1")
@@ -45,6 +48,8 @@ def _modelingModule():
 
 class ComparePageMixin:
     """The Review/Compare step's page and its parametric maps (see the module docstring)."""
+
+    FASTSURFER_SSP_FWHM_MM = 5.0        # the BPnd map's 3D-SSP smoothing with FastSurfer regions (Burak 2026-12-17)
 
     REVIEW_MEAN_MASK = False        # a striatal tracer's BPnd is low in the cortex: the brain mask alone
     DISPLAY_SETTINGS_KEY = SETTINGS_COMPARE_DISPLAY
@@ -89,6 +94,7 @@ class ComparePageMixin:
         if hasattr(self, "_buildReportBox"):
             self._buildReportBox(layout)        # the PDF / DICOM report of the comparison
         self._buildDynamicAddBox(layout)
+        self._buildMriVolumeBox(layout)         # FastSurfer mode only (NeuroWorkflowLib.mrivolume)
         layout.addStretch(1)
         self.compareMaps = {}           # {map name: volume node} of the set compared
         self._compareMapsKey = None     # the settings (JSON) of that set
@@ -161,15 +167,58 @@ class ComparePageMixin:
         key = sequence.GetID() if sequence is not None else ""
         if getattr(self, "_addDynIdFor", None) != key:
             self._addDynIdFor = key
-            self.addDynIdEdit.text = (sn.suggestedSubjectId({}, sequence.GetName().split(" dynamic ")[0])
+            imported = self._seriesFile()
+            bidsId = sn.bidsSubjectId(imported) if imported else ""
+            self.addDynIdEdit.text = (bidsId or sn.suggestedSubjectId({}, sequence.GetName().split(" dynamic ")[0])
                                       if sequence is not None else "")
         normalized = sequence is not None and bool(sequence.GetAttribute(NEURO_PREFIX + "Template"))
-        self.addDynButton.enabled = normalized and segmentation is not None and self.addDynDbCombo.count > 0
-        if sequence is not None and not normalized:
+        fastSurfer = self._fastSurferRegionsLoaded()
+        self.addDynButton.enabled = ((normalized or fastSurfer) and segmentation is not None
+                                     and self.addDynDbCombo.count > 0)
+        if fastSurfer and self.addDynDbCombo.count == 0:
+            self.addDynLabel.text = ("No user defined FastSurfer dynamic database in the database folder (create one "
+                                     "under the Dynamic tab of the Neuro PET Database Manager, Region method "
+                                     "FastSurfer).")
+        elif sequence is not None and not normalized and not fastSurfer:
             self.addDynLabel.text = "Normalize the series (Normalization step) to add it to a database."
         elif self.addDynDbCombo.count == 0 and not self.addDynLabel.text:
             self.addDynLabel.text = ("No user defined dynamic database in the database folder (create one under the "
                                      "Dynamic tab of the Neuro PET Database Manager).")
+
+    def _seriesFile(self):
+        """The file the series was imported from (BIDS 4D NIfTI; PET4D's DynamicPET.ImportedFrom), "" when it was
+        not imported from a file (DICOM) or the file is gone: kept in the database so that the subject can be made
+        again from it (Process again)."""
+        for node in (self.sequence(), self.volume(), ((self.normUndo or {}).get("previous"))):
+            if node is None or not slicer.mrmlScene.IsNodePresent(node):
+                continue
+            for key in ("DynamicPET.ImportedFrom", NEURO_PREFIX + "ImportedFrom"):
+                path = node.GetAttribute(key) or ""
+                if path and os.path.isfile(path):
+                    return os.path.abspath(path)
+        # the last series imported on the Data step, when the series is still that one (its name kept by Overwrite)
+        path, sequence = getattr(self, "importedSeriesFile", "") or "", self.sequence()
+        if path and sequence is not None and os.path.isfile(path) \
+                and sequence.GetName().startswith(sn.splitImageName(os.path.basename(path))[0]):
+            return path
+        return ""
+
+    def _dynamicDatabaseAnatomy(self):
+        """(normalized CT/MR, CT/MR as loaded, contrast, placement) of the patient for a database, (None, None, "",
+        None) when its CT/MR was not normalized with the series (no CT/MR, or the PET not registered to it)."""
+        normalized = self.node("NormalizedAnatomy")
+        if normalized is None or not slicer.mrmlScene.IsNodePresent(normalized):
+            return None, None, "", None
+        anatomy = self.anatomy()
+        if anatomy is not None and not slicer.mrmlScene.IsNodePresent(anatomy):
+            anatomy = None
+        contrast = self.contrast()[0] if anatomy is not None else self.logic.anatomyContrast(normalized)[0]
+        placement = None
+        if anatomy is not None:
+            sequence = self.sequence()
+            placement = {"how": "registered in the CT/MR step" if self.logic.petInAnatomySpace(sequence, anatomy)
+                         else "taken as aligned (PET/CT, PET/MR)", "file": anatomy.GetName()}
+        return normalized, anatomy, contrast or "", placement
 
     @staticmethod
     def _databaseKinetics(header):
@@ -181,6 +230,11 @@ class ComparePageMixin:
                      else normaldb.referenceTitle(header))
         return dict(settings, reference=reference or "")
 
+    def _fastSurferRegionsLoaded(self):
+        """Whether the workflow's regions are FastSurfer regions (the patient's T1, no normalization)."""
+        return (hasattr(self, "isFastSurfer") and self.isFastSurfer()
+                and self.logic.regionMethodOf(self.node("Segmentation")) == fsr.FASTSURFER)
+
     def onAddToDynamicDatabase(self):
         folder = self.addDynDbCombo.currentData or ""
         header = self._header(folder)
@@ -191,8 +245,16 @@ class ComparePageMixin:
         if not subjectId:
             slicer.util.warningDisplay("Type the subject ID.", windowTitle="Add to database")
             return
-        gridPath = sn.referenceMaskPath(folder, header) or (self.atlas or {}).get(neuro.BRAIN_MASK)
-        if not gridPath:
+        fastSurfer = fsr.isFastSurfer(header)
+        if fastSurfer != self._fastSurferRegionsLoaded():
+            slicer.util.errorDisplay(
+                f"'{header['name']}' is a {fsr.regionMethodTitle(header)} database but the regions are "
+                f"{'FastSurfer' if self._fastSurferRegionsLoaded() else 'atlas'} regions: a database takes the "
+                "subjects of its own region method.", windowTitle="Add to database")
+            return
+        gridPath = None if fastSurfer else (sn.referenceMaskPath(folder, header)
+                                            or (self.atlas or {}).get(neuro.BRAIN_MASK))
+        if not gridPath and not fastSurfer:
             slicer.util.errorDisplay(f"'{header['name']}' has no reference mask and the space has no brain mask: no "
                                      "database grid.", windowTitle="Add to database")
             return
@@ -210,7 +272,7 @@ class ComparePageMixin:
                 windowTitle="Add to database")
             return
         try:
-            ready = self._ensureCompareMaps()
+            ready = True if fastSurfer else self._ensureCompareMaps()        # FastSurfer: no voxel maps
             key = self._settingsKey(settings)
             ready = ready and self._ensureRegionFits(widget, state, settings, key, force=True)
         except Exception as error:
@@ -219,14 +281,17 @@ class ComparePageMixin:
             return
         if not ready:
             return
-        maps = {name: node for name, node in self.compareMaps.items() if slicer.mrmlScene.IsNodePresent(node)}
+        maps = {} if fastSurfer else {name: node for name, node in self.compareMaps.items()
+                                      if slicer.mrmlScene.IsNodePresent(node)}
         _, results, names, k2ref = self._regionFits
         fits = {names[s]: dict(r.get("values") or {}) for s, r in results.items()
                 if not r.get("error") and not nr.isReferenceRegion(names.get(s, ""))}
         used = self.usedNormalization(sequence) or self.usedNormalization(summed)
         age, sex = self._reviewAgeAndSex()
         notes = []
-        if used is None:
+        if fastSurfer:
+            pass                    # no normalization
+        elif used is None:
             notes.append("The series' normalization settings are not known.")
         else:
             normDifferences = normaldb.normalizationDifferences(header.get("normalization"), used)
@@ -248,8 +313,45 @@ class ComparePageMixin:
         replace = normaldb.hasSubject(folder, subjectId)
         if replace:
             notes.append(f"Subject '{subjectId}' is already in the database: it will be replaced.")
-        text = (f"Add '{sequence.GetName()}' to '{header['name']}' as '{subjectId}'?\n\nMaps: "
-                + ", ".join(normaldb.kinetics(header)["maps"]) + f"; {len(fits)} regions' TAC fits; the summed image.")
+        segmentation = self.node("Segmentation")
+        edited = self.logic.regionsEdited(segmentation)
+        referenceVolume = self.logic.segmentVolumeMl(segmentation, widget.referenceId())
+        if edited:
+            notes.append("The regions were edited by hand for this patient (Segment Editor): saved with the subject "
+                         f"as {normaldb.subjectDir(subjectId)}/regions_edited.seg.nrrd; reference "
+                         + dn.referenceText(settings.get("reference"), True, referenceVolume) + ".")
+        volumes = self.logic.fastSurferVolumes(segmentation) if fastSurfer else {}
+        if fastSurfer:          # the T1 the regions were made from, as it is (no normalized copy)
+            normalizedAnatomy, anatomy, contrast = None, self.anatomy(), fsr.CONTRAST
+            placement = ({"how": "registered in the CT/MR step" if self.logic.petInAnatomySpace(sequence, anatomy)
+                          else "taken as aligned (PET/MR)", "file": anatomy.GetName()} if anatomy is not None
+                         else None)
+        else:
+            normalizedAnatomy, anatomy, contrast, placement = self._dynamicDatabaseAnatomy()
+        if fastSurfer:
+            pass
+        elif normalizedAnatomy is None and self.anatomy() is not None:
+            notes.append("The CT/MR was not normalized with the series (register the series to it in the CT/MR step "
+                         "before the normalization): it is not added.")
+        elif normalizedAnatomy is not None and anatomy is None:
+            notes.append("The CT/MR of the Data step is not in the scene any more: only its normalized copy is added.")
+        sourceFile = self._seriesFile()
+        if not sourceFile:
+            notes.append("The series was not imported from a file (or the file is gone): the subject cannot be made "
+                         "again with 'Process again' in the Database Manager.")
+        if fastSurfer:
+            text = (f"Add '{sequence.GetName()}' to '{header['name']}' as '{subjectId}'?\n\n{len(fits)} regions' "
+                    f"TAC fits; the volumes of {len(volumes)} structures; the FastSurfer regions"
+                    + (f"; the T1 ('{anatomy.GetName()}')" if anatomy is not None else "")
+                    + (f"; the series file ({os.path.basename(sourceFile)})" if sourceFile else "")
+                    + ". No voxel maps (a FastSurfer database).")
+        else:
+            text = (f"Add '{sequence.GetName()}' to '{header['name']}' as '{subjectId}'?\n\nMaps: "
+                    + ", ".join(normaldb.kinetics(header)["maps"]) + f"; {len(fits)} regions' TAC fits; the summed "
+                    "image"
+                    + (f"; its {contrast or 'CT/MR'} ('{normalizedAnatomy.GetName()}')" if normalizedAnatomy is not None
+                       else "")
+                    + (f"; the series file ({os.path.basename(sourceFile)})" if sourceFile else "") + ".")
         if notes:
             text += "\n\n" + "\n".join("- " + n for n in notes)
         if not slicer.util.confirmOkCancelDisplay(text, windowTitle="Add to database"):
@@ -265,7 +367,11 @@ class ComparePageMixin:
                 referenceName=settings.get("reference") or "", settings=settings,
                 writeRegionsCsv=(lambda path: widget.logic.exportCsv(path, analysis, results, model))
                 if analysis is not None else None,
-                source=sequence.GetName(), scanDate=scanDate, replace=replace, seriesSmoothing=seriesSmoothing)
+                source=sequence.GetName(), scanDate=scanDate, replace=replace, seriesSmoothing=seriesSmoothing,
+                sourceFile=sourceFile, anatomy=normalizedAnatomy, contrast=contrast, anatomyNative=anatomy,
+                placement=placement, editedRegions=segmentation if edited else None,
+                referenceVolumeMl=referenceVolume, fastSurferRegions=segmentation if fastSurfer else None,
+                volumes=volumes)
         except Exception as error:
             logging.exception("Dynamic Neuro: could not add the subject")
             slicer.util.errorDisplay(f"Could not add the patient to the database:\n{error}",
@@ -275,8 +381,10 @@ class ComparePageMixin:
             qt.QApplication.restoreOverrideCursor()
         self._fillDatabases(force=True)
         count = normaldb.subjectCount(folder, normaldb.readHeader(folder))
-        self.addDynLabel.text = (f"'{row['id']}' added to '{header['name']}' (now {count} subjects). Its mean / SD "
-                                 "maps are out of date: compute them again in the Neuro PET Database Manager.")
+        self.addDynLabel.text = (f"'{row['id']}' added to '{header['name']}' (now {count} subjects)."
+                                 + (" Its regional values and volumes are stored (FastSurfer database)." if fastSurfer
+                                    else " Its mean / SD maps are out of date: compute them again in the Neuro PET "
+                                    "Database Manager."))
 
     def _resetCompareState(self):
         self.compareMaps = {}
@@ -334,7 +442,7 @@ class ComparePageMixin:
         sequence, segmentation = self.sequence(), self.node("Segmentation")
         relevant = {k: settings.get(k) for k in dn.relevantKeys(settings.get("model"))} if settings else {}
         return json.dumps([sequence.GetID() if sequence else "", segmentation.GetID() if segmentation else "",
-                           relevant], sort_keys=True, default=str)
+                           self.logic.regionsEditCount(segmentation), relevant], sort_keys=True, default=str)
 
     def _kineticsText(self, settings):
         if not settings:
@@ -342,7 +450,14 @@ class ComparePageMixin:
         model = settings["model"]
         text = normaldb.kineticsText(dict(settings, maps=list(normaldb.KINETIC_MAPS[model]),
                                           primaryMap=normaldb.PRIMARY_MAPS[model]))
-        return f"{text}; reference {settings.get('reference')}" + (
+        segmentation = self.node("Segmentation")
+        try:
+            modeling = self.stepWidget(self._modelStep())
+            volume = self.logic.segmentVolumeMl(segmentation, modeling.referenceId()) if modeling else None
+        except Exception:       # noqa: BLE001 - the text without the volume
+            volume = None
+        reference = dn.referenceText(settings.get("reference"), self.logic.regionsEdited(segmentation), volume)
+        return f"{text}; reference {reference}" + (
             "" if settings.get("clipNegative", True) else "; negative values kept")
 
     # --- the maps -------------------------------------------------------------------------------------
@@ -359,6 +474,10 @@ class ComparePageMixin:
                     or bool(node.GetAttribute(COMPARE_MAP_ATTRIBUTE)) != own):
                 continue
             if node.GetAttribute(KM_PREFIX + "Segmentation") not in (None, "", segmentation.GetID()):
+                continue
+            # regions edited by hand: only maps made from them as they are now (the reference changed)
+            if self.logic.regionsEdited(segmentation) and node.GetAttribute(REGIONS_EDIT_COUNT_ATTRIBUTE) != \
+                    str(self.logic.regionsEditCount(segmentation)):
                 continue
             state = node.GetAttribute(KM_PREFIX + "FitState")
             ok, _ = dn.mapsAcceptable(state)
@@ -490,9 +609,11 @@ class ComparePageMixin:
         if self._regionFits and self._regionFits[3]:
             options["k2ref"] = self._regionFits[3][0]
         brainMask = widget.brainMask()
-        if brainMask is None and neuro.BRAIN_MASK in (self.atlas or {}):
+        # FastSurfer regions (the patient's space): the whole field of view, not only inside the regions, so the map
+        # looks like the PET (Burak 2026-12-16); the regional values come from the regions' TACs either way
+        if brainMask is None and neuro.BRAIN_MASK in (self.atlas or {}) and not self._fastSurferRegionsLoaded():
             brainMask = self.logic.loadAtlasVolume(self.atlas[neuro.BRAIN_MASK], name=f"{self.spaceName()} brain mask")
-        if brainMask is None:
+        if brainMask is None and not self._fastSurferRegionsLoaded():
             logging.warning("Neuro Compare: no brain mask, the maps are made in the whole field of view")
         dialog, progress = self._progressDialog("Review/Compare", f"The {model} maps...")
         qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
@@ -516,8 +637,10 @@ class ComparePageMixin:
             if (node.GetAttribute(COMPARE_MAP_ATTRIBUTE) and node.GetID() not in keep
                     and node.GetAttribute(KM_PREFIX + "Sequence") == sequence.GetID()):
                 slicer.mrmlScene.RemoveNode(node)
+        segmentation = self.node("Segmentation")
         for node in maps.values():
             node.SetAttribute(COMPARE_MAP_ATTRIBUTE, "1")
+            node.SetAttribute(REGIONS_EDIT_COUNT_ATTRIBUTE, str(self.logic.regionsEditCount(segmentation)))
         self._adoptMaps(maps, key)
         note = f" (reference k2' {options['k2ref']:.4g}/min)" if model == "SRTM2" and options.get("k2ref") else ""
         self.mapsLabel.text = "Made " + ", ".join(n.GetName() for n in maps.values()) + note + "."
@@ -635,7 +758,10 @@ class ComparePageMixin:
     # --- hooks of the review mixins ---------------------------------------------------------------------
     def _reviewHeader(self, folder):
         """The dynamic database's header as the map picked's (normaldb.mapHeader: its mean / SD, regional statistics
-        of the regional value picked, surface projections); None without a database or its maps of that map."""
+        of the regional value picked, surface projections); None without a database or its maps of that map, and
+        with FastSurfer regions (no comparison with a database yet, Burak 2026-12-16)."""
+        if self._fastSurferRegionsLoaded():
+            return None
         header = self._header(folder) if folder else None
         name = self._selectedMapName()
         if header is None or not normaldb.isDynamic(header) or not name or \
@@ -652,12 +778,15 @@ class ComparePageMixin:
 
     def _reviewReady(self, volume, segmentation, header):
         sequence = self.sequence()
+        if self._fastSurferRegionsLoaded():     # the patient's space: the series registered to the T1
+            return sequence is not None and segmentation is not None
         return (sequence is not None and bool(sequence.GetAttribute(NEURO_PREFIX + "Template"))
                 and segmentation is not None)
 
     def _reviewImageLine(self, volume):
         sequence = self.sequence()
         line = f"Series: {sequence.GetName() if sequence else 'none'}" + (
+            " (the patient's space, on the T1)" if self._fastSurferRegionsLoaded() else
             " (normalized)" if sequence is not None and sequence.GetAttribute(NEURO_PREFIX + "Template") else "")
         return line + (f"<br>Map: {volume.GetName()}" if volume is not None else "<br>Map: not made yet")
 
@@ -668,6 +797,10 @@ class ComparePageMixin:
         if result.get("map") == mapName and result.get("regionValues"):
             how = result["regionValues"]
         return dn.regionValueTitle(mapName, how)
+
+    def _petRowTitle(self):
+        """The parametric map the image row of the slices shows (its label: BPnd, Ki ...)."""
+        return self._selectedMapName() or "Map"
 
     def _isFusionExcluded(self, node):
         """The series' summed image and the parametric maps are not fusion images."""
@@ -683,10 +816,36 @@ class ComparePageMixin:
     def _defaultReviewLayout():
         return nr.LAYOUT_SINGLE     # slices, 3D-SSP and table
 
+    # BPnd / DVR voxels at the fit's bound (clipped at 100) are left out of the window
+    CLIPPED_MAP_VALUE = 99.0
+
     def _initPetWindow(self, percentile=True):
-        """The map's window: 0 to its 99.5th percentile (BPnd is clipped at 100 in a few voxels)."""
+        """The map's window (Burak 2026-12-16): 0 to the map's maximum in the brain (the regions of the comparison,
+        else the non-zero voxels), the voxels clipped at the fit's bound and the hottest 0.1 % (noise) left out."""
         from StaticNeuroPETLib.review_colors import ReviewColorsMixin
-        ReviewColorsMixin._initPetWindow(self, True)
+        volume = self.reviewVolume()
+        if volume is None:
+            return
+        array = np.asarray(slicer.util.arrayFromVolume(volume), dtype=np.float32)
+        union = (self.reviewResult or {}).get("union")
+        inside = np.asarray(union, dtype=bool) if union is not None and np.shape(union) == array.shape else None
+        if inside is None or not inside.any():
+            inside = array != 0
+        values = array[inside & np.isfinite(array)]
+        values = values[values < self.CLIPPED_MAP_VALUE]
+        if values.size < 10:
+            ReviewColorsMixin._initPetWindow(self, True)
+            return
+        top = float(np.percentile(values, 99.9))
+        top = top if top > 0 else float(values.max()) or 1.0
+        finite = array[np.isfinite(array)]
+        self.petWindowRange.blockSignals(True)
+        self.petWindowRange.minimum = min(0.0, float(values.min()))
+        self.petWindowRange.maximum = max(float(finite.max()) if finite.size else top, top)
+        self.petWindowRange.singleStep = max(top / 200.0, 0.001)
+        self.petWindowRange.setValues(0.0, top)
+        self.petWindowRange.blockSignals(False)
+        self._applyPetDisplay()
 
     # --- the page's state -----------------------------------------------------------------------------
     def _updateCompareBox(self):

@@ -628,3 +628,14 @@ def test_white_matter_reference():
     with pytest.raises(ValueError):
         neuro.whiteMatterReferenceMask(wm, labels, [99], ijkToRas)
     assert neuro.isWhiteMatterReference(" centrum semiovale (white matter) ")
+
+
+def test_white_matter_segment_names():
+    """The drawn white matter (renamed Cerebral White Matter 2026-12-17; the old name kept for the stored regions of
+    the FDG databases), not FastSurfer's own 'Cerebral white matter L / R'."""
+    for name in ("Cerebral White Matter", "Cerebral White Matter R", "Centrum Semiovale L", "centrum semiovale",
+                 neuro.WHITE_MATTER_REFERENCE):
+        assert neuro.isWhiteMatterSegment(name), name
+    for name in ("Cerebral white matter L", "Cerebellum White Matter R", "Putamen L"):
+        assert not neuro.isWhiteMatterSegment(name), name
+    assert neuro.fixedValuesOf([(1, "Cerebral White Matter R", (0, 0, 0)), (2, "Putamen L", (0, 0, 0))]) == [1]

@@ -9,6 +9,7 @@ import qt
 BANNER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Resources", "Images",
                            "banner.jpg")
 MAX_HEIGHT = 240        # logical pixels: the banner never takes more of the panel than this
+SCROLLBAR_SLACK = 24    # width changes up to this (a scroll bar) keep the shown picture
 
 
 class MergenBanner(qt.QLabel):
@@ -22,6 +23,13 @@ class MergenBanner(qt.QLabel):
             qt.QLabel.__init__(self, parent)
         self._pixmap = None
         self._shownWidth = -1
+        # the picture is refitted from the event loop, never inside resizeEvent: refitting changes the fixed height,
+        # which can show / hide the panel's scroll bar and resize the label again (a resize loop while the module
+        # panel is being resized, e.g. when Castor gives the panel its width back)
+        self._fitTimer = qt.QTimer(self)      # goes with the label
+        self._fitTimer.setSingleShot(True)
+        self._fitTimer.setInterval(50)
+        self._fitTimer.connect("timeout()", self._fit)
         self.setAlignment(qt.Qt.AlignCenter)
         self.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
         self.setMinimumWidth(1)
@@ -31,8 +39,6 @@ class MergenBanner(qt.QLabel):
             self._pixmap = None if pixmap.isNull() else pixmap
         if self._pixmap is None:
             self.hide()
-        else:
-            self._fit()
 
     def hasPicture(self):
         return self._pixmap is not None
@@ -40,8 +46,12 @@ class MergenBanner(qt.QLabel):
     def _fit(self):
         if self._pixmap is None:
             return
+        if not self.isVisible():
+            return
         width = max(1, self.contentsRect().width())
-        if width == self._shownWidth:
+        # a few pixels (a scroll bar appearing / going) do not refit: that would change the height and could bring
+        # the scroll bar back, endlessly
+        if self._shownWidth > 0 and abs(width - self._shownWidth) <= SCROLLBAR_SLACK:
             return
         self._shownWidth = width
         ratio = self._pixmap.height() / max(1, self._pixmap.width())
@@ -64,8 +74,8 @@ class MergenBanner(qt.QLabel):
 
     def showEvent(self, event):
         qt.QLabel.showEvent(self, event)
-        self._fit()
+        self._fitTimer.start()
 
     def resizeEvent(self, event):
         qt.QLabel.resizeEvent(self, event)
-        self._fit()
+        self._fitTimer.start()

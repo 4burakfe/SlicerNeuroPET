@@ -172,7 +172,8 @@ class ReviewMouseMixin:
         key) of a 3D-SSP view."""
         out = []
         for row, widget in self._reviewSliceWidgets():
-            out.append((widget.sliceView().interactor(), "pet" if row == nr.PET_ROW else "score", widget.sliceView()))
+            what = {nr.PET_ROW: "pet", nr.MR_ROW: "anatomy"}.get(row, "score")
+            out.append((widget.sliceView().interactor(), what, widget.sliceView()))
         for key, (widget, _) in self._sspViewNodes().items():
             out.append((widget.threeDView().interactor(), key, widget.threeDView()))
         for key, (widget, _) in self._cutViewNodes().items():
@@ -229,6 +230,8 @@ class ReviewMouseMixin:
         box) for a score window symmetric about 0; None when the view has none."""
         if what == "pet":
             return "range", self.petWindowRange
+        if what == "anatomy":       # the MR row (FastSurfer regions): the image window of the fusion box
+            return "range", self.anatomyWindowRange
         if what == "score":
             return "maximum", self.scoreMaximumSpin
         if self.sspMapCombo.currentData == ssp.MAP_PATIENT and what[0] == nr.SSP_MAIN:

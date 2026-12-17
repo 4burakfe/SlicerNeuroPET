@@ -79,15 +79,30 @@ def sideLabels(key):
     return ("L", "R") if right[0] > 0 else ("R", "L")
 
 
-def cutCamera(direction):
+def turned(vector, rotation=None):
+    """A direction of the standard orientation in the RAS the surface lies in: rotation (3 x 3, the surface's RAS
+    directions to the standard ones, e.g. the head's turn found from its FastSurfer regions) inverted; the vector
+    itself without one."""
+    v = np.asarray(vector, dtype=np.float64)
+    return v if rotation is None else np.asarray(rotation, dtype=np.float64).T @ v
+
+
+def camera(key, rotation=None):
+    """(direction from the brain centre to the camera, view up) of the view key (CAMERAS), turned with the head
+    (rotation: see turned) so that the views show it upright."""
+    direction, up = CAMERAS[key]
+    return turned(direction, rotation), turned(up, rotation)
+
+
+def cutCamera(direction, rotation=None):
     """(unit direction from the brain centre to the camera, view up) of a cut view: up as near the superior as the
-    direction allows."""
+    direction allows; rotation: both turned with the head (see turned)."""
     d = np.asarray(direction, dtype=np.float64)
     d = d / np.linalg.norm(d)
     up = np.array([0.0, 0.0, 1.0]) - d[2] * d
     if np.linalg.norm(up) < 1e-6:
         up = np.array([0.0, 1.0, 0.0]) - d[1] * d
-    return d, up / np.linalg.norm(up)
+    return turned(d, rotation), turned(up / np.linalg.norm(up), rotation)
 
 
 def cutNormal(sliceNormal, cameraDirection):

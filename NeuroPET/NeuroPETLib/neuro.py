@@ -1220,7 +1220,12 @@ WHITE_MATTER_REFERENCE = "Centrum Semiovale (white matter)"
 # CerebrA PET, 2026-11-21): used instead of the white matter rule below. Also a region (labels.csv, split at the
 # midline into R / L; not grown, in no group, left out of the 3D-SSP brain); the region list then offers it as the
 # reference 'Centrum Semiovale' and WHITE_MATTER_REFERENCE is kept for the settings and databases that name it.
-WHITE_MATTER_SEGMENT = "Centrum Semiovale"
+# Renamed 'Cerebral White Matter' (Burak 2026-12-17: the drawn region, 73 mL from the ventricles' level upward, is deep
+# cerebral white matter rather than the centrum semiovale alone). The old name is still recognised as this segment:
+# the FDG databases' stored regions (stats/regions.seg.nrrd, regions.json) name it 'Centrum Semiovale R / L' until
+# their statistics are computed again.
+WHITE_MATTER_SEGMENT = "Cerebral White Matter"
+LEGACY_WHITE_MATTER_SEGMENTS = ("Centrum Semiovale",)
 WM_REFERENCE_PROBABILITY = 0.9      # the core of the white matter (MNI white matter probability)
 
 
@@ -1231,8 +1236,12 @@ def isWhiteMatterReference(name):
 def isWhiteMatterSegment(name):
     """The centrum semiovale drawn in a segmentation or its region ('Centrum Semiovale', '... R', '... L', the
     reference names)."""
-    name = re.sub(r"\s+[rl]$", "", str(name or "").strip().lower())
-    return name in (WHITE_MATTER_SEGMENT.lower(), WHITE_MATTER_REFERENCE.lower())
+    base = re.sub(r"\s+[RLrl]$", "", str(name or "").strip())
+    # the new name matched with its capitals: FastSurfer's own 'Cerebral white matter L / R' (the whole hemispheric
+    # white matter, a structure of the patient's regions) is not this drawn segment
+    if base == WHITE_MATTER_SEGMENT:
+        return True
+    return base.lower() in [n.lower() for n in LEGACY_WHITE_MATTER_SEGMENTS] + [WHITE_MATTER_REFERENCE.lower()]
 
 
 def drawnWhiteMatterReference(info):
@@ -1288,7 +1297,7 @@ def whiteMatterReferenceMask(wm, labels, ventricleValues, ijkToRas, brainMask=No
     return mask
 
 
-NO_GROW_WORDS = ("ventricle", "optic chiasm", "centrum semiovale")     # CSF, the chiasm, the drawn white matter
+NO_GROW_WORDS = ("ventricle", "optic chiasm", "centrum semiovale", "cerebral white matter")     # CSF, the chiasm, the drawn white matter
 
 
 def fixedValuesOf(entries):

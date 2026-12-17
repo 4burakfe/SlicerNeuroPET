@@ -52,6 +52,9 @@ DEFAULT_MAXIMUM = 7.0           # score window: -7 ... +7 SD, 0 in the middle
 _POINTS = {
     "SSP_Rainbow": ((0, 0, 0, 0), (41, 0, 0, 0.5), (84, 0, 0.5, 1), (126, 0, 1, 0), (169, 1, 1, 0), (211, 1, 0, 0),
                     (255, 1, 1, 1)),
+    # SSP_Rainbow up to red, no white at the top (Burak 2026-12-17: the PET slices and the patient's 3D-SSP)
+    "SSP_RainbowRed": ((0, 0, 0, 0), (41, 0, 0, 0.5), (84, 0, 0.5, 1), (126, 0, 1, 0), (169, 1, 1, 0),
+                       (212, 1, 0.5, 0), (255, 1, 0, 0)),
     "SSP-PET-DICOM": ((0, 0, 0, 0), (31, 0, 0.4, 0.4), (63, 0, 0, 0.8), (95, 0.4, 0, 0.8), (127, 0.8, 0, 0.8),
                       (159, 0.9, 0.3, 0.3), (191, 1, 0.5, 0), (223, 1, 0.8, 0.5), (255, 1, 1, 1)),
     "SSP_HotIron": ((0, 0, 0, 0), (63, 0.5, 0, 0), (127, 1, 0, 0), (191, 1, 1, 0), (255, 1, 1, 1)),
@@ -83,7 +86,7 @@ _STEPS = {
     "SSP_Rainbow10": ((0, 0, 0), (0.3, 0, 0.5), (0, 0, 1), (0, 0.7, 1), (0, 1, 0), (0.6, 1, 0), (1, 1, 0),
                       (1, 0.5, 0), (1, 0, 0), (1, 1, 1)),
 }
-SCORE_COLORMAPS = ("SSP_Turbo", "SSP_IceFire", "SSP_IceFire2", "SSP_Rainbow", "SSP_Rainbow10", "SSP-PET-DICOM",
+SCORE_COLORMAPS = ("SSP_Turbo", "SSP_IceFire", "SSP_IceFire2", "SSP_Rainbow", "SSP_RainbowRed", "SSP_Rainbow10", "SSP-PET-DICOM",
                    "SSP_HotIron", "SSP_Inferno", "SSP_Viridis", "SSP_CoolWarm", "SSP_GreyZero", "SSP_PurpleOrange",
                    "ColdToHotRainbow", "DivergingBlueRed", "Plasma", "Viridis")     # the first is the default
 # the diverging maps with a neutral colour at 0: shown below the normals / the threshold they are neither reversed nor
@@ -753,6 +756,10 @@ LAYOUT_IDS = tuple(k for k, _ in LAYOUTS)
 MONITOR2_TITLE = "Static Neuro (Monitor 2)"
 ORIENTATIONS = (("Axial", "#F34A33"), ("Coronal", "#6EB04B"), ("Sagittal", "#EDD54C"))
 PET_ROW, SCORE_ROW = "PET", "Score"
+# FastSurfer regions (the patient's space): the patient's MR in a row of its own above the PET (Burak 2026-12-17:
+# the slices 3 x 3)
+MR_ROW = "MR"
+ROW_LABELS = {PET_ROW: "", SCORE_ROW: "S", MR_ROW: "M"}
 VIEW_PREFIX = "NeuroRev"
 VIEW_GROUP = 93
 # 2 x 4: each medial view beside the lateral one of the same hemisphere (top row: the left lateral, then the left
@@ -888,7 +895,7 @@ def defaultLayout(screens):
 
 
 def _sliceView(row, orientation, color):
-    label = ("" if row == PET_ROW else "S") + orientation[0]
+    label = ROW_LABELS.get(row, "") + orientation[0]
     return (f'<item><view class="vtkMRMLSliceNode" singletontag="{sliceViewName(row, orientation)}">'
             f'<property name="orientation" action="default">{orientation}</property>'
             f'<property name="viewlabel" action="default">{label}</property>'
@@ -897,12 +904,17 @@ def _sliceView(row, orientation, color):
             '</view></item>')
 
 
-def _sliceRows():
+def sliceRowKeys(mrRow=False):
+    """The slice rows from the top: the MR (mrRow: FastSurfer regions), the PET, the scores."""
+    return ((MR_ROW,) if mrRow else ()) + (PET_ROW, SCORE_ROW)
+
+
+def _sliceRows(mrRow=False):
     return ['<item><layout type="horizontal" split="false">' + "".join(
-        _sliceView(row, o, c) for o, c in ORIENTATIONS) + '</layout></item>' for row in (PET_ROW, SCORE_ROW)]
+        _sliceView(row, o, c) for o, c in ORIENTATIONS) + '</layout></item>' for row in sliceRowKeys(mrRow)]
 
 
-def _cutRows(viewSet=SSP_MAIN, slices=True):
+def _cutRows(viewSet=SSP_MAIN, slices=True, mrRow=False):
     """The cut 3D-SSP layout's columns: the PET slices, the score slices (axial, coronal, sagittal; not without
     slices), the 3D-SSP (viewSet: the main one or the low scores') cut at each slice from the left and from the right
     anterior superior, the whole 3D-SSP from both."""
@@ -923,8 +935,8 @@ def _cutRows(viewSet=SSP_MAIN, slices=True):
     def column(items):
         return '<item><layout type="vertical" split="false">' + "".join(items) + '</layout></item>'
     # columns (not rows): the last one has two views, all five equally wide
-    return ([column(_sliceView(PET_ROW, o, c) for o, c in ORIENTATIONS),
-             column(_sliceView(SCORE_ROW, o, c) for o, c in ORIENTATIONS)] if slices else []) + [
+    return ([column(_sliceView(row, o, c) for o, c in ORIENTATIONS) for row in sliceRowKeys(mrRow)]
+            if slices else []) + [
         column(threeD(o, side, title, c) for o, c in ORIENTATIONS) for side, title, _ in CUT_SIDES] + [
         column(whole(key, title) for key, title in SSP_OBLIQUE_VIEWS)]
 
@@ -968,17 +980,18 @@ def tableByDefault(layoutId, default=True):
     return False if layoutId in TABLE_HIDDEN_LAYOUTS else bool(default)
 
 
-def layoutXml(layoutId=LAYOUT_SINGLE, mainViewportAttributes="", medial=True, table=True, peelGrid=False):
+def layoutXml(layoutId=LAYOUT_SINGLE, mainViewportAttributes="", medial=True, table=True, peelGrid=False,
+              mrRow=False):
     """The layout description of a review layout. mainViewportAttributes: XML attributes of the main window viewport
     of the dual monitor layout (as in Slicer's own dual monitor layouts); medial: the medial 3D-SSP views (regions
     with sides); table: the region table on the right (in the main window of the dual monitor layouts); peelGrid:
-    the unfolded brain's maps 2 x 2 (the wide maps)."""
+    the unfolded brain's maps 2 x 2 (the wide maps); mrRow: the MR slices above the PET (FastSurfer regions)."""
     if layoutId == LAYOUT_SLICES:
-        return _withTable(_sliceRows(), table)
+        return _withTable(_sliceRows(mrRow), table)
     if layoutId == LAYOUT_PEEL:
         return _peelLayout(table, peelGrid)
     if layoutId in (LAYOUT_CUTS, LAYOUT_CUTS_LOW):
-        rows = _cutRows(SSP_LOW if layoutId == LAYOUT_CUTS_LOW else SSP_MAIN)
+        rows = _cutRows(SSP_LOW if layoutId == LAYOUT_CUTS_LOW else SSP_MAIN, mrRow=mrRow)
         return _tableRight(f'<layout type="horizontal" split="false">{"".join(rows)}</layout>', table, 800)
     sspRows = _sspRows(SSP_MAIN, medial) + (_sspRows(SSP_LOW, medial) if layoutId in (LAYOUT_DUAL_LOW, LAYOUT_SSP_LOW)
                                             else [])
@@ -987,9 +1000,9 @@ def layoutXml(layoutId=LAYOUT_SINGLE, mainViewportAttributes="", medial=True, ta
     if layoutId in DUAL_LAYOUTS:
         # the main window: the slices (and the 3D-SSP: the single monitor layout) and the table
         if layoutId in (LAYOUT_DUAL_PEEL, LAYOUT_DUAL_LOWMAP):
-            main = _withTable(_sliceRows() + _sspRows(SSP_MAIN, medial), table)
+            main = _withTable(_sliceRows(mrRow) + _sspRows(SSP_MAIN, medial), table)
         else:
-            main = _withTable(_sliceRows(), table)
+            main = _withTable(_sliceRows(mrRow), table)
         main = main.replace('<layout ', f'<layout{mainViewportAttributes} ', 1)
         # the second screen
         if layoutId in (LAYOUT_DUAL_CUTS, LAYOUT_DUAL_CUTS_LOW):
@@ -1005,4 +1018,4 @@ def layoutXml(layoutId=LAYOUT_SINGLE, mainViewportAttributes="", medial=True, ta
         return ('<viewports>' + main
                 + f'<layout name="StaticNeuroMonitor2" type="vertical" split="false" label="{MONITOR2_TITLE}" '
                   'dockable="true" dockPosition="floating">' + second + '</layout></viewports>')
-    return _withTable(_sliceRows() + _sspRows(SSP_MAIN, medial), table)
+    return _withTable(_sliceRows(mrRow) + _sspRows(SSP_MAIN, medial), table)

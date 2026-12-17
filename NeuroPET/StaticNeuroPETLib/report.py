@@ -318,6 +318,7 @@ class ReportMixin:
         surface = self.reviewResult["ssp"]["surface"]
         values = np.asarray(values, np.float32)
         center = self._sspCenter()
+        rotation = self._sspRotation()
         points = np.asarray(surface["points"], dtype=np.float64)
         half = 0.5 * (points.max(axis=0) - points.min(axis=0)) if len(points) else np.full(3, 100.0)
         scale = 1.05 * float(max(half))
@@ -331,7 +332,7 @@ class ReportMixin:
                 else:
                     piece, index = ssp.piece(surface, part)
                 polys[part] = self.logic.surfacePolyData(piece, values if index is None else values[index])
-            direction, up = ssp.CAMERAS[key]
+            direction, up = ssp.camera(key, rotation)
             position = center + SSP_CAMERA_DISTANCE * np.asarray(direction, dtype=np.float64)
             out.append((key, polys[part], (tuple(center), tuple(position), tuple(up)), scale))
         return out

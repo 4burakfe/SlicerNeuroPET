@@ -86,7 +86,7 @@ def test_default_map_and_titles():
     assert dn.defaultMap("unknown") is None
     assert dn.regionValueTitle("BPnd", dn.REGION_TAC_FIT) == "BPnd (TAC fit)"
     assert dn.regionValueTitle("R1", dn.REGION_VOXEL_MEAN) == "R1 mean"
-    assert set(dn.COMPARE_MODELS) == set(normaldb.KINETIC_MAPS)
+    assert set(dn.COMPARE_MODELS) == set(normaldb.REFERENCE_MODELS)
 
 
 def dynamicHeader(**statistics):
@@ -157,3 +157,28 @@ def test_series_smoothing_of_a_dynamic_database(tmp_path):
     assert normaldb.seriesSmoothingWarning(header, 3.0) != ""
     header["seriesSmoothingFwhmMm"] = -1.0
     assert any("smoothing" in e.lower() for e in normaldb.validateHeader(header))
+
+
+def test_reference_text_and_edited_fields():
+    assert dn.referenceText("Cerebellum Gray Matter (reference)") == "Cerebellum Gray Matter (reference) (atlas)"
+    assert dn.referenceText("Cereb", True, 31.24) == "Cereb (manual, 31.2 mL)"
+    assert dn.referenceText("Cereb", False, None) == "Cereb (atlas)"
+    assert dn.referenceText("Cereb", True, "x") == "Cereb (manual)"
+    fields = dn.editedSubjectFields(True, "subjects/s1/regions_edited.seg.nrrd", 31.24)
+    assert fields == {"regionsEdited": "1", "regionsFile": "subjects/s1/regions_edited.seg.nrrd",
+                      "referenceKind": "manual", "referenceVolumeMl": "31.24"}
+    assert dn.editedSubjectFields(False) == {"regionsEdited": "", "regionsFile": "", "referenceKind": "atlas",
+                                             "referenceVolumeMl": ""}
+    for key in fields:
+        assert key in normaldb.SUBJECT_COLUMNS
+
+
+def test_edited_regions_text_of_the_subjects():
+    assert normaldb.editedRegionsText([]) == ""
+    assert normaldb.editedRegionsText([{"id": "a"}]).startswith("none")
+    subjects = [{"id": "a", "regionsEdited": "1", "referenceVolumeMl": "52.1"}, {"id": "b"},
+                {"id": "c", "regionsEdited": "1", "referenceVolumeMl": "60.34"}]
+    assert normaldb.editedRegionsText(subjects) == "2 of 3 subjects (manual reference 52.1-60.3 mL): a, c"
+    assert normaldb.subjectRegionsEdited({"regionsEdited": "true"})
+    assert not normaldb.subjectRegionsEdited({"regionsEdited": ""})
+    assert normaldb.editedRegionsFileName("s1") == "subjects/s1/regions_edited.seg.nrrd"

@@ -21,6 +21,7 @@ import qt
 import slicer
 
 from NeuroWorkflowLib.base import NEURO_PREFIX, STEP_MODEL, _button, _ijkToRas
+from NeuroPETLib import dynamicneuro as dn
 from NeuroPETLib import neuroreport as rp
 
 from StaticNeuroPETLib.constants import REPORT_BANNER_PATH
@@ -176,7 +177,55 @@ class DynamicReportMixin:
         self.modelReportPdfButton.connect("clicked()", lambda: self.onSaveModelingReport(False))
         self.modelReportDicomButton.connect("clicked()", lambda: self.onSaveModelingReport(True))
         self.modelReportBox = box
+        # the reference region used, how it was drawn (atlas / edited by hand) and its volume, above the box
+        self.modelReferenceLabel = qt.QLabel()
+        self.modelReferenceLabel.wordWrap = True
+        self.modelReferenceLabel.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
+        layout.insertWidget(layout.indexOf(box), self.modelReferenceLabel)
+        combo = getattr(panel, "referenceCombo", None)
+        if combo is None:
+            modeling = self._modelingStepWidget() if hasattr(self, "_modelingStepWidget") else None
+            combo = getattr(modeling, "referenceCombo", None)
+        if combo is not None:
+            combo.connect("currentIndexChanged(int)", lambda i: self._updateModelReferenceLabel())
         return box
+
+    def _referenceDescription(self, modeling):
+        """(name, edited, mL) of the Modeling step's reference region: its name, whether the workflow's regions
+        were edited by hand (Regions step: Load regions and edit) and its volume (mL); None without a reference."""
+        referenceId = modeling.referenceId() if modeling is not None else None
+        segmentation = modeling.segmentationSelector.currentNode() if modeling is not None else None
+        if not referenceId or segmentation is None:
+            return None
+        segment = segmentation.GetSegmentation().GetSegment(referenceId)
+        if segment is None:
+            return None
+        return (segment.GetName(), self.logic.regionsEdited(segmentation),
+                self.logic.segmentVolumeMl(segmentation, referenceId))
+
+    def _referenceText(self, modeling):
+        """'Cerebellum Gray Matter (reference) (manual, 31.2 mL)'; '' without a reference region."""
+        described = self._referenceDescription(modeling)
+        return dn.referenceText(*described) if described else ""
+
+    def _updateModelReferenceLabel(self):
+        label = getattr(self, "modelReferenceLabel", None)
+        if label is None:
+            return
+        try:
+            modeling = self._modelingStepWidget() if hasattr(self, "_modelingStepWidget") else None
+            described = self._referenceDescription(modeling)
+        except Exception:
+            logging.debug("Neuro: the reference region could not be described", exc_info=True)
+            described = None
+        if not described:
+            label.text = ""
+            return
+        name, edited, volume = described
+        text = dn.referenceText(name, edited, volume)
+        label.text = (f"<b>Reference region:</b> {text}" + (
+            " <span style='color:#c0392b'>edited by hand (Segment Editor): the fits and the maps take it as "
+            "drawn</span>" if edited else ""))
 
     def _showModelingReportBox(self, shown):
         """The box belongs to the workflow: hidden when the Modeling module is used on its own."""
@@ -184,6 +233,11 @@ class DynamicReportMixin:
             box = self._modelingReportBox() if shown else getattr(self, "modelReportBox", None)
             if box is not None:
                 box.visible = bool(shown)
+            label = getattr(self, "modelReferenceLabel", None)
+            if label is not None:
+                label.visible = bool(shown)
+                if shown:
+                    self._updateModelReferenceLabel()
         except Exception:
             logging.warning("Neuro: the Modeling report box could not be shown", exc_info=True)
 
@@ -212,7 +266,7 @@ class DynamicReportMixin:
         rows = [("Model", spec.title)]
         reference = modeling.referenceId()
         if spec.inputKind == "reference":
-            rows.append(("Reference region", analysis.name(reference)))
+            rows.append(("Reference region", self._referenceText(modeling) or analysis.name(reference)))
         elif modeling.usesPlasmaFile():
             rows.append(("Input", "Plasma curve (file)"))
         else:
@@ -309,19 +363,27 @@ class DynamicReportMixin:
         kin = self._kin()
         analysis = modeling.analysis
         key = getattr(modeling, "resultsModel", None) or modeling.modelKey()
-        columns = ["Region"] + [kin.columnTitle(c) for c in kin.resultColumns(key)] + ["Notes"]
+        # the volume of each region when its segmentation gives it (FastSurfer regions: in the patient's T1)
+        volumes = analysis.hasVolumes() if hasattr(analysis, "hasVolumes") else False
+        columns = (["Region"] + (["Volume (mL)"] if volumes else [])
+                   + [kin.columnTitle(c) for c in kin.resultColumns(key)] + ["Notes"])
         reference = modeling.referenceId()
+        described = self._referenceDescription(modeling)
+        referenceNote = ("reference (" + dn.referenceText(*described).rsplit(" (", 1)[-1]
+                         if described else "reference")
         rows, colors = [], {}
         for segmentId, segment in analysis.segments.items():
             result = modeling.results.get(segmentId)
-            note = "reference" if segmentId == reference else ""
+            note = referenceNote if segmentId == reference else ""
             if result is None or result.get("error"):
-                values = [""] * (len(columns) - 2)
+                values = [""] * (len(columns) - 2 - int(volumes))
                 note = "; ".join(v for v in (note, (result or {}).get("error", "")) if v)
             else:
                 values = [kin.formatNumber(v) for v in kin.resultRow(result)]
                 note = "; ".join(v for v in [note] + list(result.get("warnings") or []) if v)
-            rows.append([segment["name"]] + values + [note])
+            volume = segment.get("volumeMl") if volumes else None
+            rows.append([segment["name"]] + ([] if not volumes else ["" if volume is None else f"{volume:.2f}"])
+                        + values + [note])
             colors[segment["name"]] = segment["color"]
         rows = rp.sortedTableRows(rows)
         swatches = []

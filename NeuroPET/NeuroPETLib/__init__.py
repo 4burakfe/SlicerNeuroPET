@@ -12,6 +12,9 @@
                 DICOM secondary capture images
     ssp         3D-SSP (Minoshima): projection along the inward surface normals, vertex scores, the normals'
                 projections (.npz), surface colours (numpy + scipy)
+    fastsurfer  FastSurfer regions (Burak 2026-12-16): the region method of a workflow / database (atlas or
+                fastsurfer), the FastSurfer region table and its reference regions, the structures' volumes (numpy),
+                and the link to the DeepNeuroSeg extension (found like PET4D, not a dependency yet)
     staticneuro Static Neuro PET/SPECT helpers: what a static brain image is (PET / SPECT, units, nuclide, tracer
                 from the loaders' tags) and which normal databases fit it (no Slicer)
     synreg          re-exports PET4D's DICOMGatedDynamicPETLib.synreg (the SyN step, ANTsPy), needs PET4D

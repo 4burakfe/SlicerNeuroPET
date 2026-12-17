@@ -83,6 +83,8 @@ from NeuroWorkflowLib.compare import ComparePageMixin, COMPARE_MAP_ROLE  # noqa:
 from NeuroWorkflowLib.dynamicdb import DynamicDatabaseLogicMixin  # noqa: E402
 from NeuroWorkflowLib.dynreport import DynamicReportMixin  # noqa: E402
 from NeuroWorkflowLib.dyntoolbar import ModelingToolbarMixin  # noqa: E402
+from NeuroWorkflowLib.brainreg import BrainRegistrationMixin  # noqa: E402
+from NeuroWorkflowLib.mrivolume import MriVolumeMixin  # noqa: E402
 from NeuroPETLib import neuroreview as nr  # noqa: E402
 # the review of the Static Neuro module (its mixins) on the parametric maps: the Review/Compare step
 from StaticNeuroPETLib.constants import STEP_REVIEW  # noqa: E402
@@ -125,7 +127,10 @@ class DynamicNeuroPET(ScriptedLoadableModule):
             "modules. The extension brings the MNI 2009c space and the CerebrA segmentations; more spaces and "
             "segmentations go in your atlas folder (~/NeuroPET/Atlas, 'Open atlas folder' in step 4). A dynamic "
             "normal database (Neuro PET Database Manager) can be picked in step 4: its normalization, region and "
-            "kinetic settings are then used.")
+            "kinetic settings are then used. With the region method FastSurfer (Data step; needs the DeepNeuroSeg "
+            "extension and the patient's T1 MR) the regions are made from the patient's own T1 in step 5 (the series "
+            "registered to it in step 3, no normalization; step 4 then only picks a FastSurfer database) and the "
+            "Modeling tables show the volumes of the structures.")
         parent.acknowledgementText = (
             "Part of Mergen (Neuro PET/SPECT Analysis), built on the PET4D (DICOM Gated / Dynamic PET) extension. "
             "MNI ICBM 152 nonlinear symmetric 2009c template: Fonov "
@@ -154,6 +159,7 @@ class DynamicNeuroPETLogic(DynamicDatabaseLogicMixin, ReviewLogicMixin, Database
 
 
 class DynamicNeuroPETWidget(ModelingToolbarMixin,
+                            BrainRegistrationMixin,
                             DynamicReportMixin,
                             ReportMixin,
                             ComparePageMixin,
@@ -168,6 +174,7 @@ class DynamicNeuroPETWidget(ModelingToolbarMixin,
                             ReviewPeelMixin,
                             ReviewLayoutMixin,
                             ReviewMouseMixin,
+                            MriVolumeMixin,
                             NeuroWorkflowWidget):
     """The workflow's widget (NeuroWorkflowLib.base.NeuroWorkflowWidget) with the Dynamic Neuro steps; the dynamic
     normal database picked on the Normalization page ('' for none: never blocking), its normalization settings the
@@ -213,8 +220,9 @@ class DynamicNeuroPETWidget(ModelingToolbarMixin,
         states = NeuroWorkflowWidget.stepStates(self)
         sequence = self.sequence()
         normalized = sequence is not None and bool(sequence.GetAttribute(NEURO_PREFIX + "Template"))
-        states[STEP_COMPARE] = (STATE_READY if normalized and self.node("Segmentation") is not None
-                                else STATE_WAITING)
+        # FastSurfer regions: the step adds the patient to a FastSurfer database (no comparison yet)
+        states[STEP_COMPARE] = (STATE_READY if (normalized or self._fastSurferRegionsLoaded())
+                                and self.node("Segmentation") is not None else STATE_WAITING)
         return states
 
     def refresh(self):
@@ -274,6 +282,9 @@ class DynamicNeuroPETWidget(ModelingToolbarMixin,
                 qt.QTimer.singleShot(200, self._autoCompare)
             return
         NeuroWorkflowWidget._callStep(self, key, method)
+        if key == STEP_REG and method in ("enter", "exit"):
+            # PET to T1 inside the FastSurfer brain mask, from the early frames (box under the PET4D panel)
+            self._showBrainRegBox(method == "enter")
         if key == STEP_MODEL and method in ("enter", "exit"):
             self._showModelingReportBox(method == "enter")      # the workflow's report box under the panel
             self._updateModelingTools(method == "enter")
@@ -353,7 +364,8 @@ class DynamicNeuroPETWidget(ModelingToolbarMixin,
     def _normHardenText(sequence, template, method):
         return (f"Resample the {sequence.GetNumberOfDataNodes()} frames of '{sequence.GetName()}' (and its summed "
                 f"image) through the normalization onto the field of view of the template '{template.GetName()}'."
-                + ("\nThe CT/MR is normalized too (on the template grid)." if method == METHOD_ANATOMY else "")
+                + "\nThe CT/MR is normalized too (on the template grid) with the CT/MR method, or when the series "
+                "was registered to it in the CT/MR step."
                 + "\n\nOverwrite (default) replaces the series with the normalized one and cannot be undone: the "
                 "series in the patient space is not kept in memory (load it again to start over). Save separately "
                 "keeps it next to the normalized one (Revert removes the normalized one); a dynamic series takes a "

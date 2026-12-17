@@ -773,7 +773,8 @@ def test_dynamic_header(tmp_path):
     assert normaldb.kineticOptions(suvr)["window"] == (40.0, 60.0)
     assert normaldb.kineticOptions(normaldb.defaultKinetics())["window"] is None
     assert normaldb.kineticOptions(dict(normaldb.defaultKinetics("LoganRef"), tStarMin=30, k2ref="0.2")) == {
-        "weighting": "duration", "tStar": 30.0, "k2ref": 0.2, "window": None, "clipNegative": True}
+        "weighting": "duration", "tStar": 30.0, "k2ref": 0.2, "window": None, "clipNegative": True,
+        "endMin": None, "lumpedConstant": 0.65}
     assert normaldb.kineticErrors(dict(normaldb.defaultKinetics("LoganRef"), tStarMin=0))
     assert normaldb.kineticsText(h["kinetics"], short=True) == "SRTM2: BPnd, R1, k2"
     assert "last 30 min" in normaldb.kineticsText(normaldb.defaultKinetics("SUVR"))
@@ -1020,3 +1021,23 @@ def test_statistics_groups_with_regression():
     assert isinstance(normaldb.groupAccumulator(groups[normaldb.AGE_REGRESSION]), normaldb.RunningRegression)
     assert normaldb.groupMinimum(groups[normaldb.AGE_REGRESSION]) == 3
     assert normaldb.AGE_REGRESSION not in normaldb.statisticsGroups(header(), subjects)
+
+
+
+def test_plasma_input_kinetics():
+    logan = normaldb.defaultKinetics("Logan")
+    assert logan["maps"] == ["VT", "DVR"] and logan["primaryMap"] == "VT"
+    assert normaldb.isPlasmaModel("Logan") and not normaldb.isPlasmaModel("SRTM2")
+    assert normaldb.kineticErrors(logan) == []
+    patlak = normaldb.defaultKinetics("Patlak")
+    patlak["maps"] = ["Ki", "KiR", "MRGlu"]
+    patlak["primaryMap"] = "MRGlu"
+    assert normaldb.kineticErrors(patlak) == []
+    patlak["maps"] = ["Ki", "MRGlu"]
+    assert any("keeps all of its maps" in e for e in normaldb.kineticErrors(patlak))
+    bad = dict(logan, endMin=-5)
+    assert any("scan end" in e for e in normaldb.kineticErrors(bad))
+    options = normaldb.kineticOptions(dict(logan, endMin="120"))
+    assert options["endMin"] == 120.0 and options["lumpedConstant"] == 0.65
+    text = normaldb.kineticsText(dict(logan, endMin=120))
+    assert "arterial input" in text and "scan end 120 min" in text

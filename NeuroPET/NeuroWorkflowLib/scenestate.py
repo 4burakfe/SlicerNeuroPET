@@ -97,12 +97,20 @@ def registerPet4dLayouts():
                                ("DynamicPETModeling", dict(mainLabel="S"))):
         try:
             module = __import__(moduleName)
-            if moduleName == "DynamicPETModeling":
-                kwargs["mainShare"] = module.MAIN_SHARE
-            addLayout(module.LAYOUT_ID, dynamicviews.layoutXml(
-                16, orientation=module.DEFAULT_ORIENTATION, mainView=module.MAIN_VIEW,
-                framePrefix=module.FRAME_VIEW_PREFIX, emptyPrefix=module.EMPTY_VIEW_PREFIX,
-                viewGroup=module.VIEW_GROUP, **kwargs))
+            if hasattr(module, "FRAME_VIEW_PREFIX"):        # older PET4D: one Slicer slice view per frame
+                if moduleName == "DynamicPETModeling":
+                    kwargs["mainShare"] = module.MAIN_SHARE
+                xml = dynamicviews.layoutXml(
+                    16, orientation=module.DEFAULT_ORIENTATION, mainView=module.MAIN_VIEW,
+                    framePrefix=module.FRAME_VIEW_PREFIX, emptyPrefix=module.EMPTY_VIEW_PREFIX,
+                    viewGroup=module.VIEW_GROUP, **kwargs)
+            else:
+                # PET4D draws the frames in its own frame grid widget (framegrid.py), whose view factory is made
+                # when the step opens: the placeholder is the large view alone (the step sets the full layout)
+                xml = ('<layout type="horizontal">' + dynamicviews._sliceViewXml(
+                    module.MAIN_VIEW, kwargs["mainLabel"], "#F34A33", module.DEFAULT_ORIENTATION, module.VIEW_GROUP)
+                    + '</layout>')
+            addLayout(module.LAYOUT_ID, xml)
         except Exception:
             logging.debug(f"Neuro: could not register the layout of {moduleName}", exc_info=True)
 

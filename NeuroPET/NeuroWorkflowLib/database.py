@@ -22,6 +22,7 @@ from NeuroWorkflowLib.base import (NeuroWorkflowWidget, METHOD_ANATOMY, METHOD_P
                                    NORM_PATIENT_PET_COLOR_ID, NORM_TEMPLATE_PET_COLOR_ID, PET_TEMPLATE_ATTRIBUTE,
                                    PREFIX, iterativeFromStepList)
 from NeuroPETLib import credits, dbfilter, neuro, normaldb, staticneuro as sn
+from NeuroPETLib import fastsurfer as fsr
 
 # application settings key: kept from the PET4D extension (the neuro modules came from it), so the folder stays picked
 SETTINGS_DB_ROOT = "DICOMGatedDynamicPET/NeuroDatabase/RootFolder"     # shared with the Neuro PET Database Manager
@@ -30,7 +31,8 @@ NORMALIZATION_ATTRIBUTE = NEURO_PREFIX + "Normalization"    # JSON of the settin
 WARNING_STYLE = "<span style='color:#c0392b'>{}</span>"
 # columns of the database table on the Normalization page (normaldb.summary keys; Burak 2026-12-13)
 DATABASE_TABLE_COLUMNS = (("name", "Name"), ("radiopharmaceutical", "Radiopharmaceutical"),
-                          ("registration", "Registration"), ("segmentation", "Segmentation"),
+                          ("regionMethod", "Region method"), ("registration", "Registration"),
+                          ("segmentation", "Segmentation"),
                           ("reference", "Reference region"), ("subjects", "Subjects"), ("ageModel", "Age effect"),
                           ("statistics", "Mean / SD"), ("kind", "Type"))
 DATABASE_COLUMN_MAX_WIDTH = 360     # px (in the picker window); longer texts are cut ('...'), the tooltip has them
@@ -135,6 +137,7 @@ class NormalizationDatabaseMixin:
     def _buildNormPage(self):
         page = NeuroWorkflowWidget._buildNormPage(self)
         box = qt.QGroupBox("Normal database")
+        box.setProperty("fastSurferKeep", True)        # shown with FastSurfer regions too (no normalization)
         form = qt.QFormLayout(box)
         self.dbRootPath = ctk.ctkPathLineEdit()
         self.dbRootPath.filters = ctk.ctkPathLineEdit.Dirs
@@ -211,7 +214,14 @@ class NormalizationDatabaseMixin:
         self.dbDialogInfo = qt.QLabel()
         self.dbDialogInfo.wordWrap = True
         layout.addWidget(self.dbDialogInfo)
-        buttons = qt.QDialogButtonBox(qt.QDialogButtonBox.Ok | qt.QDialogButtonBox.Cancel)
+        # Select / Cancel added one by one (Burak 2026-12-17: the buttons were missing; PythonQt took the OR of the
+        # standard buttons for the constructor's orientation, so the box had none)
+        buttons = qt.QDialogButtonBox()
+        self.dbSelectButton = buttons.addButton("Select", qt.QDialogButtonBox.AcceptRole)
+        self.dbSelectButton.toolTip = "Pick the database of the selected row"
+        self.dbSelectButton.setDefault(True)
+        cancelButton = buttons.addButton("Cancel", qt.QDialogButtonBox.RejectRole)
+        cancelButton.toolTip = "Close without changing the database"
         buttons.connect("accepted()", dialog.accept)
         buttons.connect("rejected()", dialog.reject)
         layout.addWidget(buttons)
@@ -229,6 +239,8 @@ class NormalizationDatabaseMixin:
 
     def _updateDialogInfo(self):
         folder = self._tableFolder()
+        if hasattr(self, "dbSelectButton"):
+            self.dbSelectButton.enabled = folder is not None
         header = self._header(folder) if folder else None
         if header is None:
             self.dbDialogInfo.text = "" if folder is None else "No database: the regional values only."
@@ -248,6 +260,9 @@ class NormalizationDatabaseMixin:
         folder = self._tableFolder()
         if folder is not None and folder != self._database():
             self._setDatabase(folder, chosen=True)
+        elif folder is not None:        # the database shown confirmed: picked by hand, remembered as the last one
+            self._databaseChosen = True
+            qt.QSettings().setValue(SETTINGS_LAST_DATABASE + self._lastDatabaseMode(), folder or "")
 
     def _updatePickedLabel(self):
         if not hasattr(self, "dbPickedLabel") or not hasattr(self, "databaseRows"):
@@ -412,6 +427,46 @@ class NormalizationDatabaseMixin:
                     self._applyNormalizationSettings(header)
         NeuroWorkflowWidget._defaultMethod(self)
 
+    def _brainMaskDefault(self, method, masked):
+        """The brain mask (skull-stripped template) default of a method: the picked database's when it stores one for
+        that method (Burak 2026-12-17: the skull-stripped template came back by itself after a method change), else
+        masked (the module's default)."""
+        folder = self._database() if getattr(self, "databaseRows", None) else ""
+        header = self._header(folder) if folder else None
+        norm = (header or {}).get("normalization") or {}
+        if norm.get("brainMask") is not None and (not norm.get("method") or norm.get("method") == method):
+            return bool(norm["brainMask"])
+        return masked
+
+    def _onNormPageEnter(self):
+        """The Normalization page shown, the image not normalized: the picked database's settings put on it once per
+        database, image and CT/MR (Burak 2026-12-17: the first opening did not show them), so later changes by hand
+        stay."""
+        if self.normResult is not None or not hasattr(self, "methodCombo"):
+            return
+        self._fillDatabases()
+        folder = self._database() if getattr(self, "databaseRows", None) else ""
+        header = self._header(folder) if folder else None
+        if header is None:
+            return
+        volume = self.volume()
+        key = self._databaseDefaultsKey(folder) + (volume.GetID() if volume is not None else "",)
+        if key == getattr(self, "_dbEnterKey", None):
+            return
+        self._dbEnterKey = key
+        self._applyNormalizationSettings(header)
+        self._dbDefaultsKey = self._databaseDefaultsKey(folder)
+        self._updateNormButtons()
+        self._updateDatabaseInfo()
+
+    def _resetDatabaseChoice(self):
+        """A closed scene (a new patient): the database is picked again (the last one picked, Burak 2026-12-17) and its
+        settings put on the pages again."""
+        self._databaseKey = None
+        self._databaseChosen = False
+        self._dbDefaultsKey = None
+        self._dbEnterKey = None
+
     def _databaseDefaultsKey(self, folder):
         anatomy = self.anatomy() if hasattr(self, "anatomy") else None
         return (folder or "", anatomy.GetID() if anatomy is not None else "")
@@ -468,7 +523,7 @@ class NormalizationDatabaseMixin:
             if norm.get("deformable") is not None and len(self.normStepCombos) > 1:
                 combo = self.normStepCombos[1]
                 combo.setCurrentIndex(max(0, combo.findData("BSpline" if norm["deformable"] else "")))
-        if norm.get("brainMask") is not None and self.maskCheck.enabled:
+        if norm.get("brainMask") is not None:       # also while the box is disabled (the space's mask not read yet)
             self.maskCheck.checked = bool(norm["brainMask"])
         self._updateTemplateChoice()
 
@@ -491,12 +546,15 @@ class NormalizationDatabaseMixin:
             return
         info = self._databaseImageInfo()
         root = self.logic.databaseRoot()
-        key = (root, info["modality"], info["nuclide"], info["tracer"])
+        method = self.regionMethod() if hasattr(self, "regionMethod") else fsr.ATLAS
+        key = (root, info["modality"], info["nuclide"], info["tracer"], method)
         if key == self._databaseKey and not force:
             return
         self._databaseKey = key
         try:
-            self.databaseRows = self.logic.databases(root, info)
+            # only the databases of the workflow's region method (Burak 2026-12-16: an atlas workflow never takes a
+            # FastSurfer database, nor the other way round)
+            self.databaseRows = [row for row in self.logic.databases(root, info) if fsr.methodFits(method, row[1])]
         except Exception:
             logging.warning("Neuro: could not list the databases", exc_info=True)
             self.databaseRows = []
@@ -515,14 +573,19 @@ class NormalizationDatabaseMixin:
         self.dbCombo.setCurrentIndex(max(0, self.dbCombo.findData(current)))
         self.dbCombo.blockSignals(False)
         self._fillDatabaseTable()
-        if not self._databaseChosen and not current:
-            last = self._lastDatabase()
-            best = next((folder for folder, _, rank, _ in self.databaseRows if rank == 0 and folder == last), "") or \
-                next((folder for folder, _, rank, _ in self.databaseRows if rank == 0), "")
-            if best:
-                self._setDatabase(best, chosen=False)
-        elif current and self._header(current) is None:
+        ranks = {folder: rank for folder, _, rank, _ in self.databaseRows}
+        if current and current not in ranks:
             self._setDatabase("", chosen=False)
+            current = ""
+        if not self._databaseChosen and (not current or ranks.get(current, 0) > 0):
+            # picked automatically (not by hand): the last database picked by hand when it fits the image, else the
+            # first that fits; an automatic pick that no longer fits (the image loaded after it) picked again
+            # (Burak 2026-12-17: the last database remembered after a closed scene)
+            last = self._lastDatabase()
+            best = (last if last and ranks.get(last) == 0 else "") or \
+                next((folder for folder, _, rank, _ in self.databaseRows if rank == 0), "")
+            if best and best != current:
+                self._setDatabase(best, chosen=False)
         self._databasesChanged()
         self._updateDatabaseInfo()
         self._updateTemplateChoice()
@@ -585,14 +648,20 @@ class NormalizationDatabaseMixin:
                                       + (" The database picked is hidden by the filter." if hiddenPick else ""))
 
     def _lastDatabaseMode(self):
-        return str(getattr(self, "DATABASE_MODE", "") or "static")
+        """The settings key of the last database: per workflow (static / dynamic) and region method (a FastSurfer
+        workflow lists the FastSurfer databases only)."""
+        mode = str(getattr(self, "DATABASE_MODE", "") or "static")
+        method = self.regionMethod() if hasattr(self, "regionMethod") else fsr.ATLAS
+        return mode + ("-fastsurfer" if method == fsr.FASTSURFER else "")
 
     def _lastDatabase(self):
-        """The folder of the database picked last in this workflow ('' when none)."""
+        """The folder of the database picked last by hand in this workflow ('' when "No database" was picked, None
+        when none was ever picked)."""
         try:
-            return str(qt.QSettings().value(SETTINGS_LAST_DATABASE + self._lastDatabaseMode()) or "")
+            value = qt.QSettings().value(SETTINGS_LAST_DATABASE + self._lastDatabaseMode())
+            return None if value is None else str(value or "")
         except Exception:       # noqa: BLE001
-            return ""
+            return None
 
     def _selectDatabaseRow(self, folder):
         self._updatePickedLabel()
@@ -699,9 +768,14 @@ class NormalizationDatabaseMixin:
                 smoothingWarning = normaldb.seriesSmoothingWarning(header, seriesSmoothingOf(sequence))
                 if smoothingWarning:
                     lines.append(WARNING_STYLE.format(smoothingWarning))
-            if not self._meanComputed(folder, header):
-                lines.append("Its mean / SD maps are not computed yet.")
-            lines.extend(self._normalizationWarnings(header))
+            if fsr.isFastSurfer(header):
+                lines.append("A FastSurfer database: the regions from each subject's own T1, no normalization and no "
+                             "voxel maps (regional values and the structures' volumes). The comparison with it comes "
+                             "later; patients can be added to it.")
+            else:
+                if not self._meanComputed(folder, header):
+                    lines.append("Its mean / SD maps are not computed yet.")
+                lines.extend(self._normalizationWarnings(header))
             text = "<br>".join(lines)
             settings = sn.regionSettings(folder, header)
             regionLines = [f"Database '{header['name']}':"] + sn.settingsText(settings)
@@ -740,6 +814,16 @@ class RegionsDatabaseMixin:
 
     def _applyDatabaseSettings(self, folder, header):
         settings = sn.regionSettings(folder, header)
+        if settings["regionMethod"] == fsr.FASTSURFER:
+            if not hasattr(self, "fsGrowSpin"):
+                return
+            self.fsGrowSpin.value = settings["cortexGrowMm"]
+            self.fsGrowIntoCombo.setCurrentIndex(max(0, self.fsGrowIntoCombo.findData(settings["cortexGrowInto"])))
+            self.fsErodeSpin.value = settings["erodeReferenceMm"]
+            index = self.fsReferenceCombo.findText(settings["referenceAtlasRegion"] or fsr.DEFAULT_REFERENCE)
+            if index >= 0:
+                self.fsReferenceCombo.setCurrentIndex(index)
+            return
         if not self.setRegionAtlas(settings["regionAtlas"]):
             logging.warning(f"Neuro: the database's region atlas {settings['regionAtlas']} is not in the atlas "
                             "folders")
@@ -779,6 +863,10 @@ class RegionsDatabaseMixin:
                        self.erodeSpin):
             widget.enabled = not locked
         self.growIntoCombo.enabled = not locked and self.growSpin.value > 0
+        if hasattr(self, "fsGrowSpin"):         # FastSurfer: locked to a FastSurfer database's settings
+            for widget in (self.fsReferenceCombo, self.fsGrowSpin, self.fsErodeSpin):
+                widget.enabled = not locked
+            self._applyFastSurferLock()
         self.unlockCheck.enabled = bool(self._header(self._database()))
 
     def onUnlockToggled(self, on):
@@ -821,6 +909,11 @@ class RegionsDatabaseMixin:
 
     def _updateRegionsPage(self):
         NeuroWorkflowWidget._updateRegionsPage(self)
+        if hasattr(self, "dbCombo") and self.isFastSurfer():
+            self._fillDatabases()
+            self._applyLock()
+            self._syncEditRegionsButton()
+            return
         if hasattr(self, "dbCombo"):
             self._fillDatabases()
             self._applyLock()
@@ -837,7 +930,11 @@ class RegionsDatabaseMixin:
                                             "(Normalization step).</span>"])
                     + [f"The regions stored with '{header['name']}' are loaded (the ones its statistics were made "
                        "on)."]
-                    + ([f"Loaded: '{segmentation.GetName()}'."] if segmentation is not None else []))
+                    + ([f"Loaded: '{segmentation.GetName()}'."] if segmentation is not None else [])
+                    + (["<b>Edited by hand for this patient</b> (Segment Editor; the database is not changed): the "
+                        "later steps take them as they are."]
+                       if self.logic.regionsEdited(segmentation) else []))
+            self._syncEditRegionsButton()
 
     # --- regions step views: the PET alone, the PET on the MNI T1, the PET on the normalization's template ------
     def _regionsLayoutXml(self):

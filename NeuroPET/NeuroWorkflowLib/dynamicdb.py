@@ -23,6 +23,17 @@ MR template / synthetic PET, or PET to PET with the database's template; the CT/
 and the series hardened onto the template's field of view (PET voxel size, Overwrite); the database's regions and
 reference region (locked, as the Regions step loads them); the regions fitted and the voxel maps made with the
 database's kinetic settings (PET4D Dynamic PET Modeling logic, the template's brain mask); then added as above.
+
+The CT/MR method (2026-12-15): the subject's T1w (BIDS anat/ of the same subject and session) is loaded, the motion
+corrected summed image registered to it (PET4D defaults, rigid), the T1 normalized to the space's T1 template with
+the database's chain, and the series hardened through both (PET -> T1 -> template); the normalized T1 and the T1 as
+it was are stored with the subject.
+
+Plasma input models (normaldb.PLASMA_MODELS: Logan, 1TC, Patlak; 2026-12-15): every series needs its arterial input
+(AIF): the BIDS blood files of the scan (<scan>_recording-<label>_blood.tsv) or an input function in the database's
+blood folders (kinetics "bloodFolders", e.g. derivatives/idif_aorta, relative to the dataset); a series without one
+fails (it is not fitted with an image-derived input). The reference region is fitted with the same input first: its
+VT (VND) gives DVR / BPnd / BPP (/ BPF with fP), its Ki gives KiR; MRGlu takes the glucose of participants.tsv.
 """
 
 import json
@@ -35,11 +46,12 @@ import slicer
 import vtk
 
 from DICOMGatedDynamicPETLib import registration as reg, resampling
-from NeuroWorkflowLib.base import (METHOD_PET, METHOD_PET_TEMPLATE, NORMALIZATION_ENGINE,
+from NeuroWorkflowLib.base import (METHOD_ANATOMY, METHOD_PET, METHOD_PET_TEMPLATE, NORMALIZATION_ENGINE,
                                    NORMALIZATION_ITERATIVE_DEFORMABLE, NORMALIZATION_ITERATIVE_LINEAR,
                                    NORMALIZATION_STEPS, NORMALIZATION_WORKING_MM, PET_TEMPLATE_ATTRIBUTE,
                                    SMOOTHING_ATTRIBUTE, ATLAS_FILE_ATTRIBUTE, _ijkToRas, _vtkMatrix,
                                    iterativeChainSettings, applyNormDetails)
+from NeuroPETLib import fastsurfer as fsr
 from NeuroPETLib import (dynamicneuro as dn, neuro, neuroreview as nr, normaldb, staticneuro as sn,
                          templatebuild as tb)
 
@@ -81,7 +93,9 @@ class DynamicDatabaseLogicMixin:
 
     def addDynamicSubject(self, folder, header, maps, summed, subjectId, gridPath, age, sex, normalization, fits,
                           k2ref=None, referenceName="", settings=None, writeRegionsCsv=None, source="",
-                          scanDate="", replace=False, native="", seriesSmoothing=None, sourceFile=""):
+                          scanDate="", replace=False, native="", seriesSmoothing=None, sourceFile="", anatomy=None,
+                          contrast="", anatomyNative=None, placement=None, referenceValues=None,
+                          editedRegions=None, referenceVolumeMl=None, fastSurferRegions=None, volumes=None):
         """Add a patient to a user defined dynamic database: maps {map name: volume} (every map of the database's
         model; normalized, made with its kinetic settings) and the summed image (normalized) resampled onto the
         database grid (gridPath: its reference mask, or the space's brain mask) and saved in subjects/<id>/; fits
@@ -89,17 +103,33 @@ class DynamicDatabaseLogicMixin:
         kinetic settings, both kept with them); writeRegionsCsv(path) writes the region fits CSV (and its TACs).
         native: the relative file of the native summed image already stored (a batch); seriesSmoothing: the Data
         step's smoothing of the frames (FWHM mm, 0: none; the first subject sets the database's); sourceFile: the
-        series file (a batch: the subject can be made again from it). Returns the row written into subjects.csv."""
+        series file (the subject can be made again from it: Process again). anatomy: the subject's CT / MR normalized
+        with the series (optional, contrast 'CT' / 'T1' / ...), saved on the grid as subjects/<id>/<id>_<contrast>;
+        anatomyNative: the CT / MR as it was, stored with storeAnatomy and placement (how the series was put on it).
+        referenceValues: a plasma input model's fit of the reference region ({"VT": VND} or {"Ki": ...}; its first
+        value is the subject's referenceMean, as k2' is for SRTM2). editedRegions: the segmentation edited by hand
+        (Regions step: Load regions and edit), saved as subjects/<id>/regions_edited.seg.nrrd; the subject is then
+        marked regionsEdited with a manual reference (referenceKind) of referenceVolumeMl (mL), also in fits.json.
+        A FastSurfer database (fastsurfer.isFastSurfer(header); Burak 2026-12-16): no maps, no summed image, nothing
+        on a database grid (gridPath unused): the regional values, the regions (fastSurferRegions, the segmentation in
+        the subject's T1, saved as subjects/<id>/regions_fastsurfer.seg.nrrd unless edited) and the volumes of the
+        structures (volumes {name: mL}, in fits.json and subjects/<id>/<id>_volumes.csv); the T1 as anatomyNative.
+        Returns the row written into subjects.csv."""
         subjectId = normaldb.checkSubjectId(folder, subjectId, replace)
-        wanted = list(normaldb.kinetics(header)["maps"])
+        fastSurfer = fsr.isFastSurfer(header)
+        if fastSurfer:
+            maps, summed, anatomy = {}, None, None
+        wanted = [] if fastSurfer else list(normaldb.kinetics(header)["maps"])
         missing = [m for m in wanted if maps.get(m) is None]
         if missing:
             raise ValueError("The maps " + ", ".join(missing) + " of the database's model are missing.")
         scene = slicer.mrmlScene
         old = next((s for s in normaldb.readSubjects(folder) if s.get("id", "").lower() == subjectId.lower()), None)
         os.makedirs(os.path.join(folder, normaldb.subjectDir(subjectId)), exist_ok=True)
-        _, gridNode = self._loadLabels(gridPath)
-        nodes = [gridNode]
+        gridNode, nodes = None, []
+        if not fastSurfer:
+            _, gridNode = self._loadLabels(gridPath)
+            nodes.append(gridNode)
         files = {}
         try:
             for name in wanted:
@@ -118,12 +148,44 @@ class DynamicDatabaseLogicMixin:
                 summedFile = normaldb.summedFileName(subjectId)
                 if not slicer.util.saveNode(node, os.path.join(folder, summedFile)):
                     raise RuntimeError(f"Could not write {summedFile}")
+            anatomyFile = ""
+            if anatomy is not None:
+                contrast = contrast or self.anatomyContrast(anatomy)[0] or "T1"
+                dims = tuple(int(x) for x in gridNode.GetImageData().GetDimensions())
+                node = scene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "Neuro subject CT/MR (temporary)")
+                nodes.append(node)
+                node.SetIJKToRASMatrix(_vtkMatrix(_ijkToRas(gridNode)))
+                node.SetAndObserveImageData(self.resampleKeepingAir(anatomy, dims, _ijkToRas(gridNode)))
+                anatomyFile = normaldb.anatomyFileName(subjectId, contrast)
+                if not slicer.util.saveNode(node, os.path.join(folder, anatomyFile)):
+                    raise RuntimeError(f"Could not write {anatomyFile}")
         finally:
             for node in nodes:
                 if node is not None and scene.IsNodePresent(node):
                     scene.RemoveNode(node)
+        regionsFile = ""
+        if editedRegions is not None:
+            regionsFile = normaldb.editedRegionsFileName(subjectId)
+            if not slicer.util.saveNode(editedRegions, os.path.join(folder, regionsFile)):
+                raise RuntimeError(f"Could not write {regionsFile}")
+        elif fastSurfer and fastSurferRegions is not None:
+            regionsFile = normaldb.fastSurferRegionsFileName(subjectId)
+            if not slicer.util.saveNode(fastSurferRegions, os.path.join(folder, regionsFile)):
+                raise RuntimeError(f"Could not write {regionsFile}")
+        volumesFile = ""
+        if fastSurfer and volumes:
+            volumesFile = normaldb.volumesFileName(subjectId)
+            normaldb.writeText(os.path.join(folder, volumesFile), fsr.volumesCsv(volumes))
+        edited = dn.editedSubjectFields(editedRegions is not None, regionsFile, referenceVolumeMl)
         fitsFile = normaldb.fitsFileName(subjectId)
+        referenceValues = {k: float(v) for k, v in (referenceValues or {}).items()
+                           if v is not None and np.isfinite(float(v))}
         document = {"model": normaldb.kinetics(header)["model"], "k2ref": k2ref, "reference": referenceName,
+                    "regionsEdited": editedRegions is not None, "referenceKind": edited["referenceKind"],
+                    "referenceVolumeMl": None if referenceVolumeMl is None else float(referenceVolumeMl),
+                    "regionsFile": regionsFile, "referenceValues": referenceValues,
+                    "regionMethod": fsr.regionMethod(header),
+                    "volumesMl": {k: float(v) for k, v in (volumes or {}).items()} if fastSurfer else None,
                     "settings": settings or {}, "regions": {
                         region: {k: (None if v is None or not np.isfinite(float(v)) else float(v))
                                  for k, v in values.items()} for region, values in (fits or {}).items()}}
@@ -142,18 +204,29 @@ class DynamicDatabaseLogicMixin:
             scanDate = f"{scanDate[:4]}-{scanDate[4:6]}-{scanDate[6:]}"
         row = {"id": subjectId, "age": "" if age is None else f"{age:g}", "sex": sex or "", "scanDate": scanDate,
                "suvFile": summedFile, "suvrFile": "",
-               "referenceMean": "" if k2ref is None else f"{float(k2ref):.6g}", "reference": referenceName or "",
+               "referenceMean": f"{float(k2ref):.6g}" if k2ref is not None else (
+                   f"{next(iter(referenceValues.values())):.6g}" if referenceValues else ""),
+               "reference": referenceName or "",
                "normalization": normaldb.normalizationText(normalization), "source": source,
                "mapFiles": json.dumps(files, sort_keys=True), "fitsFile": fitsFile, "tacsFile": tacsFile,
                "nativeFile": native or "",
                "seriesSmoothingMm": "" if seriesSmoothing is None else f"{float(seriesSmoothing):g}",
-               "sourceFile": sourceFile or ""}
-        if old and replace:         # the old subject's files not written again go; its native image is kept
-            for key in ("nativeFile", "scanDate", "source", "sourceFile"):
+               "sourceFile": sourceFile or "", "volumesFile": volumesFile}
+        row.update(edited)
+        if anatomyFile:
+            row.update(anatomy=contrast, anatomyFile=anatomyFile)
+        if anatomyNative is not None:
+            row["anatomyNativeFile"] = self.storeAnatomy(folder, subjectId, anatomyNative, contrast or "", "",
+                                                         placement)
+        if old and replace:         # the old subject's files not written again go; its native images are kept
+            for key in ("nativeFile", "scanDate", "source", "sourceFile", "anatomyNativeFile"):
                 if not row.get(key) and old.get(key):
                     row[key] = old[key]
-            stale = set(normaldb.subjectMapFiles(old).values()) | {old.get("suvFile"), old.get("suvrFile")}
-            stale -= set(files.values()) | {summedFile, row.get("nativeFile")}
+            if row.get("anatomyNativeFile") and not row.get("anatomy"):
+                row["anatomy"] = old.get("anatomy", "")
+            stale = set(normaldb.subjectMapFiles(old).values()) | {old.get("suvFile"), old.get("suvrFile"),
+                                                                   old.get("anatomyFile")}
+            stale -= set(files.values()) | {summedFile, row.get("nativeFile"), row.get("anatomyFile")}
             for relative in stale:
                 path = os.path.join(folder, relative) if relative else ""
                 if path and os.path.isfile(path):
@@ -166,21 +239,18 @@ class DynamicDatabaseLogicMixin:
     def dynamicBatchPlan(self, folder, header):
         """(plan, registration settings, notes) of a batch into a dynamic database: its normalization settings
         (staticneuro.batchNormalization, the module defaults where it has none; the target its normalizationTarget);
-        PET to PET needs the database's template (of its summed images). The CT/MR method is not used in a batch: the
-        summed image is registered to the database's MNI target instead (a note says so)."""
+        PET to PET needs the database's template (of its summed images). The CT/MR method registers each subject's T1w
+        to the space's T1 template (the series follows it, see the module docstring)."""
         norm = dict(normaldb.emptyNormalization(), **(header.get("normalization") or {}))
         notes = []
-        if norm.get("method") == normaldb.NORM_ANATOMY:
-            norm.update(method=normaldb.NORM_PET, template=normaldb.normalizationTarget(header))
-            notes.append("the database normalizes the CT/MR; a batch registers the summed image to "
-                         + normaldb.templateTitle(norm["template"]))
         hasTemplate = bool(normaldb.templatePath(folder, header))
         plan = sn.batchNormalization(norm, normaldb.normalizationTarget(header), NORMALIZATION_ENGINE,
                                      {reg.ENGINE_ITERATIVE: (NORMALIZATION_ITERATIVE_LINEAR,
                                                              NORMALIZATION_ITERATIVE_DEFORMABLE),
                                       reg.ENGINE_BRAINSFIT: (NORMALIZATION_STEPS[0], "BSpline" in NORMALIZATION_STEPS)},
                                      hasTemplate)
-        method = METHOD_PET_TEMPLATE if plan["method"] == normaldb.NORM_PET_TEMPLATE else METHOD_PET
+        method = {normaldb.NORM_PET_TEMPLATE: METHOD_PET_TEMPLATE,
+                  normaldb.NORM_ANATOMY: METHOD_ANATOMY}.get(plan["method"], METHOD_PET)
         settings = self.defaultSettings(method)
         if plan["engine"] == reg.ENGINE_ITERATIVE:
             settings.update(iterativeChainSettings(plan["linear"], plan["deformable"], plan.get("syn")))
@@ -202,6 +272,8 @@ class DynamicDatabaseLogicMixin:
             node.SetAttribute(PET_TEMPLATE_ATTRIBUTE, "1")
             return node
         key = plan["template"]
+        if plan["method"] == normaldb.NORM_ANATOMY:
+            key = sn.anatomyTemplateKey(key, "T1")
         path = atlas.get(key)
         if not path and key in neuro.GENERATED and neuro.canMakeTemplate(atlas, key):
             path = self.ensureSyntheticPet(atlas, key)
@@ -250,16 +322,26 @@ class DynamicDatabaseLogicMixin:
         return items, missing
 
     def batchAddDynamic(self, folder, items, atlas=None, qc=True, progress=None, replace=False,
-                        seriesSmoothing=None):
+                        seriesSmoothing=None, seriesResampleMm=None, resampleMethod="linear",
+                        motionReferenceFrame=None, normalizationWindow=None):
         """Add normal subjects to a user defined dynamic database from their dynamic series (items: (BIDS 4D NIfTI
         path, subject ID, extra); see the module docstring for the steps). seriesSmoothing: the Data step's
-        smoothing of the frames (FWHM mm, 0: none; None: the database's, none when it has none). IDs already in the
+        smoothing of the frames (FWHM mm, 0: none; None: the database's, none when it has none); seriesResampleMm: the
+        Data step's "Resample to" after the smoothing (isotropic mm, None / 0: not resampled), as in the workflow. The
+        motion correction registers every frame to the frame of highest activity (the Motion Correction step's
+        default reference), as the workflow does. normalizationWindow: (start, end) min from the first frame's
+        start: the image registered in the normalization is the duration-weighted mean of the frames whose middle
+        lies in it instead of the summed image; an item's extra {"normalizationWindow": ...} sets it for that
+        subject. IDs already in the
         database are skipped (replace: made again and replaced); a subject that fails is logged and the batch goes
         on. qc: a PNG of the normalized summed image over the space's T1 in <database>/qc/. progress(index, total,
         text) returns False to stop. The log is <database>/qc/batch_<time>.csv. Returns (rows, log path, stopped)."""
         header = normaldb.readHeader(folder)
         if header.get("kind") != normaldb.USER_DEFINED or not normaldb.isDynamic(header):
             raise ValueError("Series can be added to user defined dynamic databases only.")
+        if fsr.isFastSurfer(header):
+            raise ValueError("A FastSurfer database takes its subjects from the Dynamic Neuro workflow for now (Add to "
+                             "database in the Review/Compare step); its batch comes later.")
         kinetics = normaldb.kinetics(header)
         errors = normaldb.kineticErrors(kinetics)
         if errors:
@@ -292,6 +374,9 @@ class DynamicDatabaseLogicMixin:
         context = {"header": header, "kinetics": kinetics, "plan": plan, "settings": settings,
                    "planNotes": planNotes, "regions": regionArguments, "template": template, "mask": mask,
                    "brainMask": brainMask, "gridPath": gridPath, "smoothing": float(seriesSmoothing or 0.0),
+                   "resampleMm": float(seriesResampleMm or 0.0), "resampleMethod": resampleMethod,
+                   "motionReferenceFrame": int(motionReferenceFrame) if motionReferenceFrame else None,
+                   "normalizationWindow": list(normalizationWindow) if normalizationWindow else None,
                    "anatomy": anatomy, "qcFolder": qcFolder, "atlas": atlas}
         rows, stopped, total = [], False, len(items)
         for index, item in enumerate(items):
@@ -307,8 +392,11 @@ class DynamicDatabaseLogicMixin:
                 def stepProgress(text, index=index, subjectId=subjectId):
                     return progress is None or progress(index, total, f"{subjectId} ({index + 1} / {total}): {text}")
                 backup = normaldb.backupSubjectFolder(folder, subjectId)
+                extra = item[2] if len(item) > 2 and isinstance(item[2], dict) else {}
+                subjectContext = dict(context, normalizationWindow=extra.get("normalizationWindow")
+                                      or context.get("normalizationWindow"))
                 try:
-                    added = self._batchDynamicSubject(folder, path, subjectId, context, stepProgress, replace)
+                    added = self._batchDynamicSubject(folder, path, subjectId, subjectContext, stepProgress, replace)
                     if added is None:
                         normaldb.restoreSubjectFolder(folder, subjectId, backup)
                         row.update(status="stopped", message="stopped")
@@ -336,6 +424,37 @@ class DynamicDatabaseLogicMixin:
         if not rows:
             self._writeDynamicBatchLog(logPath, rows)
         return rows, logPath, stopped
+
+    @staticmethod
+    def windowImage(sequence, startMin, endMin):
+        """The duration-weighted mean of the frames of a sequence whose middle lies in [startMin, endMin] (min from
+        the first frame's start; none: the frame nearest the window's centre), as a new hidden volume node (not under
+        a transform). Returns (node, "first-last" frame numbers)."""
+        from DynamicPETModeling import DynamicPETModelingLogic
+        intervals = DynamicPETModelingLogic.intervals(sequence)
+        zero = float(intervals[0]["start"])
+        middles = [((float(r["start"]) + float(r["end"])) / 2.0 - zero) / 60.0 for r in intervals]
+        picked = [i for i, m in enumerate(middles) if startMin <= m <= endMin]
+        if not picked:
+            centre = (startMin + endMin) / 2.0
+            picked = [min(range(len(middles)), key=lambda i: abs(middles[i] - centre))]
+        total, mean = 0.0, None
+        for f in picked:
+            weight = float(intervals[f]["end"]) - float(intervals[f]["start"])
+            array = slicer.util.arrayFromVolume(sequence.GetNthDataNode(f)).astype(np.float64) * weight
+            mean = array if mean is None else mean + array
+            total += weight
+        mean /= total if total > 0 else 1.0
+        first = sequence.GetNthDataNode(picked[0])
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode",
+                                                  f"{sequence.GetName()} frames {picked[0] + 1}-{picked[-1] + 1}")
+        node.SetHideFromEditors(True)
+        node.SetSaveWithScene(False)
+        matrix = vtk.vtkMatrix4x4()
+        first.GetIJKToRASMatrix(matrix)
+        node.SetIJKToRASMatrix(matrix)
+        slicer.util.updateVolumeFromArray(node, mean.astype(np.float32))
+        return node, f"{picked[0] + 1}-{picked[-1] + 1}"
 
     @staticmethod
     def _sceneNodeIds():
@@ -381,15 +500,32 @@ class DynamicDatabaseLogicMixin:
             if not progress(f"smoothing ({context['smoothing']:g} mm FWHM)"):
                 return None
             self.smoothSeries(sequence, context["smoothing"])
+        if context.get("resampleMm", 0.0) > 0:
+            if not progress(f"resampling to {context['resampleMm']:g} mm"):
+                return None
+            self.resampleSeries(sequence, context["resampleMm"], context.get("resampleMethod") or "linear")
+            notes.append(f"resampled to {context['resampleMm']:g} mm")
 
-        # motion correction: every frame to the summed image (the PET4D defaults), hardened into the series
+        # motion correction: every frame to the frame of highest activity (the Motion Correction step's default
+        # reference, as in the workflow; PET4D default settings), hardened into the series
         mcLogic = DynamicPETMotionCorrectionLogic()
         mcSettings = mcLogic.defaultSettings()
-        results = mcLogic.registerFrames(sequence, summed, None, mcSettings,
-                                         lambda i, n, text: progress(f"motion correction {i + 1} / {n}"))
+        count = sequence.GetNumberOfDataNodes()
+        if context.get("motionReferenceFrame"):
+            referenceFrame = min(max(0, context["motionReferenceFrame"] - 1), count - 1)
+        else:
+            referenceFrame = mc.maxActivityFrame(mcLogic.frameActivities(sequence))
+        reference = mcLogic.helperVolume(f"{subjectId} MC reference", sequence.GetNthDataNode(referenceFrame))
+        try:
+            results = mcLogic.registerFrames(sequence, reference, referenceFrame, mcSettings,
+                                             lambda i, n, text: progress(f"motion correction {i + 1} / {n}"))
+        finally:
+            slicer.mrmlScene.RemoveNode(reference)
+        notes.append(f"motion reference: frame {referenceFrame + 1}")
         if any(r["status"] == mc.NOT_RUN for r in results):
             return None
-        _, _, resummed = mcLogic.overwrite(sequence, results, mcSettings, summed.GetName(), True, summed, None)
+        _, _, resummed = mcLogic.overwrite(sequence, results, mcSettings, f"frame {referenceFrame + 1}", True,
+                                           summed, None)
         for result in results:
             result["image"] = None
         summed = resummed or DynamicPETRegistrationLogic.summedVolumeOf(sequence) or summed
@@ -398,11 +534,36 @@ class DynamicDatabaseLogicMixin:
         # the native summed image (motion corrected, patient space) and its normalization
         native = self.storeNative(folder, subjectId, summed, path)
         plan, template = context["plan"], context["template"]
+        method = {normaldb.NORM_PET_TEMPLATE: METHOD_PET_TEMPLATE,
+                  normaldb.NORM_ANATOMY: METHOD_ANATOMY}.get(plan["method"], METHOD_PET)
+        anatomy, anatomyPlacement, petToAnatomy = None, None, np.eye(4)
+        petImage = summed
+        if context.get("normalizationWindow"):
+            petImage, used = self.windowImage(sequence, *context["normalizationWindow"])
+            notes.append(f"normalization image (PET to template or to MR): frames {used}")
+        if method == METHOD_ANATOMY:
+            # the subject's T1w; the summed image registered to it (rigid), the series follows through the chain
+            anatomyPath, contrast = sn.findAnatomy(path, "T1")
+            if not anatomyPath:
+                raise ValueError("no T1w MR of the subject and session (anat/): the database normalizes the MR")
+            if not progress("PET to MR registration"):
+                return None
+            anatomy = self.loadAnatomyFile(anatomyPath)
+            regLogic = DynamicPETRegistrationLogic()
+            petToMr = regLogic.register(anatomy, petImage, regLogic.defaultSettings(),
+                                        lambda i, n, text: progress(f"PET to MR: {text}"))
+            if petToMr.get("bspline") is not None:
+                slicer.mrmlScene.RemoveNode(petToMr["bspline"])
+            if petToMr.get("stopped") or not petToMr.get("steps"):
+                return None
+            petToAnatomy = np.asarray(petToMr["linear"], dtype=float)
+            anatomyPlacement = {"how": "registered (rigid, batch)", "file": anatomyPath,
+                                "matrix": [float(v) for v in petToAnatomy.ravel()]}
+            notes.append("PET to MR: " + reg.stepsText(petToMr["steps"]))
         if not progress("normalization"):
             return None
-        method = METHOD_PET_TEMPLATE if plan["method"] == normaldb.NORM_PET_TEMPLATE else METHOD_PET
-        result = self.normalize(sequence, template, method, None, context["settings"], context["mask"],
-                                lambda i, n, text: progress(f"normalization: {text}"), petImage=summed)
+        result = self.normalize(sequence, template, method, anatomy, context["settings"], context["mask"],
+                                lambda i, n, text: progress(f"normalization: {text}"), petImage=petImage)
         if result.get("stopped") or not result.get("steps"):
             if result.get("bspline") is not None:
                 slicer.mrmlScene.RemoveNode(result["bspline"])
@@ -412,20 +573,52 @@ class DynamicDatabaseLogicMixin:
         chain.SetMatrixTransformToParent(_vtkMatrix(result["linear"]))
         if result.get("bspline") is not None:
             chain.SetAndObserveTransformNodeID(result["bspline"].GetID())
-        description = f"Normalized to {template.GetName()} ({reg.stepsText(result['steps'])}, batch)"
-        _, sequence, summed, _ = self.harden(sequence, template, chain, reg.OVERWRITE, reg.OUTPUT_PET_SPACING, None,
+        petEnd = chain
+        if anatomy is not None:
+            # PET -> MR (rigid) under MR -> template: the series' end of the chain
+            petEnd = DynamicPETRegistrationLogic.transformNode("vtkMRMLLinearTransformNode", "Batch PET to MR")
+            petEnd.SetMatrixTransformToParent(_vtkMatrix(petToAnatomy))
+            petEnd.SetAndObserveTransformNodeID(chain.GetID())
+        description = f"Normalized to {template.GetName()} ({reg.stepsText(result['steps'])}" \
+                      + (", through the MR" if anatomy is not None else "") + ", batch)"
+        _, sequence, summed, _ = self.harden(sequence, template, petEnd, reg.OVERWRITE, reg.OUTPUT_PET_SPACING, None,
                                              "Linear", description, method)
+        normQc = None
+        if context.get("normalizationWindow") and context["anatomy"] is not None:
+            normQc, _ = self.windowImage(sequence, *context["normalizationWindow"])   # the same frames, now normalized
+        normalizedAnatomy = None
+        if anatomy is not None:
+            try:
+                normalizedAnatomy = self.normalizedAnatomy(anatomy, template, chain)
+            except Exception as error:      # noqa: BLE001 - said in the log
+                logging.exception(f"Dynamic Neuro batch: could not normalize the MR of {subjectId}")
+                notes.append(f"the MR not stored ({error})")
         used = {k: plan.get(k) for k in normaldb.NORM_KEYS}
         for node in (sequence, summed):
             if node is not None:
                 node.SetAttribute(NORMALIZATION_ATTRIBUTE, json.dumps(used))
-        tb.writeCurrent(folder, subjectId, result["linear"], template.GetName(),
-                        result.get("bspline") is not None, result.get("volumeChange"))
+        # the native summed image's transform: PET -> (MR ->) template (linear part)
+        tb.writeCurrent(folder, subjectId, np.asarray(result["linear"], dtype=float) @ petToAnatomy,
+                        template.GetName(), result.get("bspline") is not None, result.get("volumeChange"))
 
         # the database's regions, the region fits and the voxel maps with its kinetic settings
         if not progress("regions"):
             return None
-        segmentation, referenceId = self.loadAtlasRegions(context["atlas"], **context["regions"])
+        # a subject whose regions were edited by hand (Regions step: Load regions and edit) keeps them when it is
+        # made again: its regions_edited.seg.nrrd, not the atlas
+        editedRegions, old = None, None
+        if replace:
+            old = next((s for s in normaldb.readSubjects(folder)
+                        if str(s.get("id", "")).lower() == subjectId.lower()), None)
+        editedPath = os.path.join(folder, old.get("regionsFile") or "") \
+            if old and normaldb.subjectRegionsEdited(old) and old.get("regionsFile") else ""
+        if editedPath and os.path.isfile(editedPath):
+            segmentation = slicer.util.loadSegmentation(editedPath)
+            referenceId = self.segmentIdByName(segmentation, old.get("reference") or "")
+            editedRegions = segmentation
+            notes.append("the regions edited by hand kept (" + old["regionsFile"] + ")")
+        else:
+            segmentation, referenceId = self.loadAtlasRegions(context["atlas"], **context["regions"])
         if not referenceId:
             raise ValueError("the database's reference region was not found in the regions")
         modeling = DynamicPETModelingLogic()
@@ -442,10 +635,18 @@ class DynamicDatabaseLogicMixin:
         model = kinetics["model"]
         options = kin.defaultOptions(model)
         options.update(normaldb.kineticOptions(kinetics))
+        plasma, referenceValues = None, None
+        if normaldb.isPlasmaModel(model):
+            plasma, referenceValues = self._batchPlasmaInput(path, analysis, modeling, model, referenceId, options,
+                                                             kinetics, notes)
         if not progress("fitting the regions"):
             return None
         modeling.lastK2ref = None
-        results = modeling.fitSegments(analysis, model, referenceId, options)
+        if plasma is not None:
+            # every region with the plasma input; the reference region is fitted too (left out of the fits below)
+            results = modeling.fitSegments(analysis, model, None, options, plasma)
+        else:
+            results = modeling.fitSegments(analysis, model, referenceId, options)
         k2ref = None
         if model == "SRTM2":
             k2ref = options.get("k2ref") or (modeling.lastK2ref[0] if modeling.lastK2ref else None)
@@ -459,13 +660,16 @@ class DynamicDatabaseLogicMixin:
         if failed:
             notes.append("regions not fitted: " + ", ".join(failed[:6]) + (" ..." if len(failed) > 6 else ""))
         window = options.get("window")
-        state = {"kind": "all", "model": model, "timeZero": timeZero,
+        state = {"kind": "all", "model": model, "timeZero": timeZero, "endMin": options.get("endMin"),
                  "weighting": options["weighting"], "tStar": float(options.get("tStar") or 0.0), "autoTStar": False,
                  "k2ref": float(kinetics.get("k2ref") or 0.0), "window": list(window) if window else [0.0, 0.0],
                  "clip": bool(options.get("clipNegative", True)), "referenceName": referenceName, "batch": True}
         if not progress(f"the {model} maps"):
             return None
-        maps = modeling.parametricMaps(analysis, model, referenceId, options, None, 0.0, False,
+        if referenceValues:
+            state["referenceValues"] = dict(referenceValues)
+        maps = modeling.parametricMaps(analysis, model, None if plasma is not None else referenceId, options, plasma,
+                                       0.0, False,
                                        lambda i, n: progress(f"the {model} maps {i} / {n}"),
                                        brainMask=context["brainMask"], settings=state)
         if not maps:
@@ -481,15 +685,79 @@ class DynamicDatabaseLogicMixin:
             referenceName=referenceName, settings=settingsUsed,
             writeRegionsCsv=lambda csvPath: modeling.exportCsv(csvPath, analysis, results, model),
             source=os.path.basename(path), scanDate="", replace=replace, native=native,
-            seriesSmoothing=context["smoothing"], sourceFile=os.path.abspath(path))
+            seriesSmoothing=context["smoothing"], sourceFile=os.path.abspath(path), anatomy=normalizedAnatomy,
+            contrast="T1" if anatomy is not None else "", anatomyNative=anatomy, placement=anatomyPlacement,
+            referenceValues=referenceValues, editedRegions=editedRegions,
+            referenceVolumeMl=self.segmentVolumeMl(segmentation, referenceId) if editedRegions is not None else None)
         if context["anatomy"] is not None and row.get("suvFile"):
             try:
                 self._writeSummedQc(folder, row["suvFile"], subjectId, context)
             except Exception as error:      # noqa: BLE001 - said in the log
                 logging.exception(f"Dynamic Neuro batch: no QC picture of {subjectId}")
                 notes.append(f"no QC picture ({error})")
+        if normQc is not None:
+            try:
+                self._writeNormalizationQc(normQc, subjectId, context)
+            except Exception as error:      # noqa: BLE001 - said in the log
+                logging.exception(f"Dynamic Neuro batch: no normalization QC picture of {subjectId}")
+                notes.append(f"no normalization QC picture ({error})")
         row["notes"] = "; ".join(n for n in notes if n)
         return row
+
+    def _batchPlasmaInput(self, path, analysis, modeling, model, referenceId, options, kinetics, notes):
+        """(plasma input, reference values) of a plasma input model in a batch: the scan's blood files
+        (bidspet.findBloodFiles with the database's blood folders; required), the reference region fitted with them
+        (its VT -> options VND, its Ki -> options KiRef) and the participant's glucose (options glucose, for
+        MRGlu). Raises when the series has no blood data."""
+        from DICOMGatedDynamicPETLib import bidspet
+        found = bidspet.findBloodFiles(path, kinetics.get("bloodFolders") or ())
+        if not found:
+            raise ValueError(f"no arterial input (blood data) for this series: {kinetics['model']} needs it "
+                             "(a *_blood.tsv next to the series, or an input function in the database's blood "
+                             "folders)")
+        # an input function (a derivative) wins over the raw samples when both are there
+        derived = [f for f in found if "inputfunction" in os.path.basename(f[0]).lower()]
+        modeled = [f for f in derived if "model" in os.path.basename(f[0]).lower()]
+        chosen = modeled[:1] or derived[:1] or found
+        blood = modeling.readBloodFiles([f[0] for f in chosen], [f[1] for f in chosen])
+        sidecar = bidspet.sidecarPath(path)
+        firstFrameS = 0.0
+        if sidecar:
+            with open(sidecar, encoding="utf-8-sig") as stream:
+                petSidecar = json.load(stream)
+            firstFrameS = bidspet.firstFrameStartS(petSidecar)
+            # BIDS PlasmaFreeFraction (0-100 %): fP of BPF = (VT - VND) / fP
+            try:
+                fp = float(petSidecar.get("PlasmaFreeFraction"))
+                if fp > 0:
+                    options["fp"] = fp / 100.0 if fp > 1.0 else fp
+            except (TypeError, ValueError):
+                pass
+        plasma = modeling.bloodPlasma(analysis, blood, firstFrameS)
+        notes.append("input: " + ", ".join(os.path.basename(f[0]) for f in chosen))
+        notes.extend(plasma.get("notes") or [])
+        # the participant's glucose (MRGlu)
+        participant = bidspet.readParticipant(bidspet.findParticipants(path), sn.bidsSubjectId(path))
+        glucose = bidspet.participantValue(participant, bidspet.GLUCOSE_COLUMNS, sn.bidsSession(path))
+        if glucose is not None:
+            options["glucose"] = glucose
+        elif "MRGlu" in kinetics.get("maps", ()):
+            raise ValueError("no blood glucose in participants.tsv: the database's MRGlu map needs it")
+        # the reference region with the same input
+        reference = modeling.fitSegments(analysis, model, None, options, plasma, segmentIds=[referenceId])
+        result = reference.get(referenceId) or {}
+        if result.get("error"):
+            raise ValueError(f"the reference region could not be fitted: {result['error']}")
+        values = result.get("values") or {}
+        out = {}
+        if model == "Patlak":
+            if values.get("Ki") and values["Ki"] > 0:
+                options["KiRef"] = out["Ki"] = float(values["Ki"])
+        elif values.get("VT") and values["VT"] > 0:
+            options["VND"] = out["VT"] = float(values["VT"])
+        if not out:
+            raise ValueError("the reference region's fit gave no usable VT / Ki")
+        return plasma, out
 
     def _writeSummedQc(self, folder, relative, subjectId, context):
         """The QC picture (the normalized summed image over the space's T1) of a subject's stored summed image."""
@@ -498,6 +766,20 @@ class DynamicDatabaseLogicMixin:
         try:
             BatchLogicMixin.writeQcPicture(os.path.join(context["qcFolder"], normaldb.safeName(subjectId) + "_qc.png"),
                                            node, context["anatomy"])
+        finally:
+            slicer.mrmlScene.RemoveNode(node)
+
+    def _writeNormalizationQc(self, image, subjectId, context):
+        """The QC picture <id>_qc_norm.png of the normalized image of the normalization window (frames), resampled
+        onto the space's T1 grid, over the T1."""
+        from StaticNeuroPETLib.logic_batch import BatchLogicMixin
+        t1 = self.loadAtlasVolume(context["atlas"]["T1"],
+                                  name=f"{neuro.spaceTitle(context['header'].get('space'))} T1")
+        node = self._resampledNode(image, t1, "Neuro normalization QC (temporary)")
+        try:
+            BatchLogicMixin.writeQcPicture(
+                os.path.join(context["qcFolder"], normaldb.safeName(subjectId) + "_qc_norm.png"), node,
+                context["anatomy"])
         finally:
             slicer.mrmlScene.RemoveNode(node)
 

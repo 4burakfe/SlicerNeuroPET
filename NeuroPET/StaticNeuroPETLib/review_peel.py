@@ -39,6 +39,9 @@ class ReviewPeelMixin:
 
     def _peelAnatomy(self):
         """The anatomy of the peel: the patient's normalized MR, else the MNI T1 (None without either)."""
+        if getattr(self, "_fastSurferReview", lambda: False)():      # the patient's space: the T1 itself
+            anatomy = self.anatomy()
+            return anatomy if anatomy is not None and slicer.mrmlScene.IsNodePresent(anatomy) else None
         normalized = self.node("NormalizedAnatomy")
         if (normalized is not None and slicer.mrmlScene.IsNodePresent(normalized)
                 and self.anatomy() is not None and self.contrast()[0] != "CT"):
@@ -71,15 +74,17 @@ class ReviewPeelMixin:
 
     def _peelRaysOf(self, depth, grid, center):
         """The rays of the unfolded maps (made once a brain and centre: a few seconds)."""
+        rotation = self._sspRotation()          # the head's turn (FastSurfer, upright): the map drawn upright
+        key = (center, None if rotation is None else tuple(np.round(rotation, 6).ravel()))
         cached = getattr(self, "_peelRays", None)
-        if cached is not None and cached[0] is depth and cached[1] == center:
+        if cached is not None and cached[0] is depth and cached[1] == key:
             return cached[2]
         slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
         try:
-            rays = peel.unfoldRays(depth, grid, center)
+            rays = peel.unfoldRays(depth, grid, center, rotation=rotation)
         finally:
             slicer.app.restoreOverrideCursor()
-        self._peelRays = (depth, center, rays)
+        self._peelRays = (depth, key, rays)
         return rays
 
     def _peelNode(self, name, className="vtkMRMLScalarVolumeNode"):

@@ -48,13 +48,22 @@ BATCH_PET_FALLBACK, BATCH_SKIP = "pet", "skip"
 REGISTERED_SUFFIX = " registered"
 ICON_PATH = os.path.join(_MODULE_DIR, "Resources", "Icons", "StaticNeuroPET.png")
 REPORT_BANNER_PATH = os.path.join(_MODULE_DIR, "Resources", "Images", "report_banner.jpg")    # top of the PDF report
-REVIEW_PET_COLORMAP = "Inverted grey"                  # the top row (the normalized PET / SPECT)
-REVIEW_SSP_PATIENT_COLORMAP = "PET-DICOM"       # the 3D-SSP of the patient's projected values
+# the review's own PET color maps (combo label: neuroreview table), before the PET4D ones in the PET row and the
+# patient's 3D-SSP: Rainbow (black - blue - green - yellow - red, no white) the default of both (Burak 2026-12-17: was
+# inverted grey / Hel; PET-Rainbow2's wide green band looked blurred, Turbo never reaches black)
+REVIEW_OWN_COLORMAPS = {"Rainbow": "SSP_RainbowRed", "Turbo": "SSP_Turbo"}
+REVIEW_PET_COLOR_NODE = "Neuro review PET colors"
+REVIEW_PET_COLORMAP = "Rainbow"
+# the saved display settings' version: older saved settings lose the keys whose defaults changed since
+# (2: PET colors Turbo, Dynamic 3D-SSP smoothing 5 mm, the MR outlines; 2026-12-17)
+DISPLAY_SETTINGS_VERSION = 4
+DISPLAY_SETTINGS_RESET = {2: ("petColors", "fastSurferSspFwhm"), 4: ("petColors", "sspPatientColors")}
+REVIEW_SSP_PATIENT_COLORMAP = "Rainbow"     # the 3D-SSP of the patient's projected values (2026-12-17; was Hel, PET-DICOM)
 REVIEW_PEEL_PET_COLORMAP = "Hel"          # the PET of the unfolded brain maps (and its fusion)
 REVIEW_SCORE_COLORMAP = nr.SCORE_COLORMAPS[0]     # diverging: below the normals cold, above hot
 SCORE_COLOR_NODE = "Neuro review score colors"
 # no scores (no database compared): the image in these colors in the score slices, with NO_SCORE_NOTE in a corner
-NO_SCORE_COLORMAP = "SSP_Rainbow"
+NO_SCORE_COLORMAP = "SSP_RainbowRed"
 NO_SCORE_COLOR_NODE = "Neuro review no-score colors"
 NO_SCORE_NOTE = "No database compared: the image in rainbow colors, no scores"
 REVIEW_FUSION_OPACITY = 0.6

@@ -338,8 +338,10 @@ class UnfoldRays:
         self.pixelMm = pixelMm          # the size of a pixel at the centre of the map, mm
 
 
-def unfoldRays(depth, ijkToRas, center="Scroll", width=UNFOLD_WIDTH, chunk=8192):
-    """UnfoldRays of the brain of depth (its depth map on the grid ijkToRas), the map centred on the side center."""
+def unfoldRays(depth, ijkToRas, center="Scroll", width=UNFOLD_WIDTH, chunk=8192, rotation=None):
+    """UnfoldRays of the brain of depth (its depth map on the grid ijkToRas), the map centred on the side center.
+    rotation (3 x 3, the grid's RAS directions to the standard ones: the head's turn): the rays turned with the head,
+    the map drawn as if it were upright."""
     depth = np.asarray(depth)
     m = np.asarray(ijkToRas, dtype=np.float64)
     axes(m)
@@ -377,6 +379,8 @@ def unfoldRays(depth, ijkToRas, center="Scroll", width=UNFOLD_WIDTH, chunk=8192)
         lonIn, latIn = lon[inside], lat[inside]
         directions = (np.cos(latIn)[:, None] * (np.cos(lonIn)[:, None] * front + np.sin(lonIn)[:, None] * right)
                       + np.sin(latIn)[:, None] * up)
+    if rotation is not None:        # each standard direction d to the grid's RAS: R^T d (rows: d^T R)
+        directions = np.asarray(directions, dtype=np.float64) @ np.asarray(rotation, dtype=np.float64)
     depths = np.zeros((len(directions), len(steps)), np.float16)
     shape = np.array(depth.shape)
     for start in range(0, len(directions), chunk):

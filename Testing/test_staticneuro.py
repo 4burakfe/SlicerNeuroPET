@@ -238,3 +238,37 @@ def test_anatomy_template_key():
     assert sn.anatomyTemplateKey("T2", "T2") == "T2" and sn.anatomyTemplateKey("T2", "PD") == "PD"
     assert sn.anatomyTemplateKey("db:T1", "T1") == "db:T1"
     assert sn.anatomyTemplateKey("T1", None) == "T1"
+
+
+def test_bids_subject_choices_groups(tmp_path):
+    (tmp_path / "participants.tsv").write_text(
+        "participant_id\tsessions\tage\tdiagnosis\tgender\n"
+        "sub-01\t1\t72.3\tControl\tMale\n"
+        "sub-03\t1\t77.6\tAD\tMale\n"
+        "sub-06\t1\t73.1\tMCI\tMale\n", encoding="utf-8")
+    files = []
+    for subject in ("01", "03", "06", "09"):
+        folder = tmp_path / f"sub-{subject}" / "ses-01" / "pet"
+        folder.mkdir(parents=True)
+        path = folder / f"sub-{subject}_ses-01_trc-UCBJ_pet.nii.gz"
+        path.write_bytes(b"")
+        files.append(str(path))
+    choices = {c["subject"]: c for c in sn.bidsSubjectChoices(files)}
+    assert choices["sub-01"]["normal"] and choices["sub-01"]["group"] == "Control"
+    assert choices["sub-01"]["age"] == "72.3" and choices["sub-01"]["sex"] == "Male"
+    assert not choices["sub-03"]["normal"] and not choices["sub-06"]["normal"]
+    assert choices["sub-09"]["normal"] and choices["sub-09"]["group"] == ""     # no row: nothing says otherwise
+    assert sn.isNormalGroup("Healthy control") and sn.isNormalGroup("HC") and sn.isNormalGroup("CN")
+    assert not sn.isNormalGroup("Abnormal") and not sn.isNormalGroup("MCI") and not sn.isNormalGroup("")
+    assert sn.participantGroupColumn(["participant_id", "Group"]) == "Group"
+    assert sn.participantGroupColumn(["participant_id", "age"]) == ""
+
+
+def test_bids_subject_choices_without_group_column(tmp_path):
+    (tmp_path / "participants.tsv").write_text("participant_id\tage\nsub-01\t50\n", encoding="utf-8")
+    folder = tmp_path / "sub-01" / "pet"
+    folder.mkdir(parents=True)
+    path = folder / "sub-01_pet.nii.gz"
+    path.write_bytes(b"")
+    [choice] = sn.bidsSubjectChoices([str(path)])
+    assert choice["normal"] and choice["age"] == "50"

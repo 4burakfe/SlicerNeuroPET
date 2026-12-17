@@ -15,6 +15,7 @@ import vtk
 from DICOMGatedDynamicPETLib import resampling
 from NeuroWorkflowLib.base import NeuroWorkflowLogic, _ijkToRas, _vtkMatrix
 from NeuroPETLib import neuro, normaldb, neuroreview as nr, staticneuro as sn, ssp
+from NeuroPETLib import fastsurfer as fsr
 
 from StaticNeuroPETLib.constants import SSP_MAX_EDGE_MM, SSP_TARGET_POINTS
 
@@ -54,6 +55,50 @@ class ReviewLogicMixin:
         return union | structures if structures.shape == union.shape else union
 
     @staticmethod
+    def fastSurferBrainOnGrid(labelsNode, gridNode, closingMm):
+        """bool [k, j, i] on the grid of gridNode: the FastSurfer brain of the labels node (fsr.closedBrain: every
+        structure, sulci closed by closingMm) taken there as a segment is (its transforms followed)."""
+        labels = slicer.util.arrayFromVolume(labelsNode)
+        brain = fsr.closedBrain(labels, _ijkToRas(labelsNode), closingMm)
+        if not brain.any():
+            return None
+        scene = slicer.mrmlScene
+        labelNode = scene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "Neuro review brain (temporary)")
+        segmentation = scene.AddNewNodeByClass("vtkMRMLSegmentationNode", "Neuro review brain (temporary)")
+        try:
+            labelNode.SetIJKToRASMatrix(_vtkMatrix(_ijkToRas(labelsNode)))
+            slicer.util.updateVolumeFromArray(labelNode, brain.astype(np.uint8))
+            transformId = labelsNode.GetTransformNodeID()
+            labelNode.SetAndObserveTransformNodeID(transformId)
+            segmentation.SetAndObserveTransformNodeID(transformId)
+            segmentation.SetReferenceImageGeometryParameterFromVolumeNode(labelNode)
+            if not slicer.modules.segmentations.logic().ImportLabelmapToSegmentationNode(labelNode, segmentation):
+                return None
+            seg = segmentation.GetSegmentation()
+            if seg.GetNumberOfSegments() < 1:
+                return None
+            array = slicer.util.arrayFromSegmentBinaryLabelmap(segmentation, seg.GetNthSegmentID(0), gridNode)
+            return None if array is None else np.asarray(array) > 0
+        finally:
+            scene.RemoveNode(segmentation)
+            scene.RemoveNode(labelNode)
+
+    @staticmethod
+    def fastSurferOrientation(labelsNode, gridNode):
+        """The head's turn (fsr.standardOrientation) from the FastSurfer labels node, in the RAS of gridNode (the
+        transforms between them followed when linear); None when not found."""
+        labels = slicer.util.arrayFromVolume(labelsNode)
+        ijkToRas = _ijkToRas(labelsNode)
+        toGrid = vtk.vtkMatrix4x4()
+        if slicer.vtkMRMLTransformNode.GetMatrixTransformBetweenNodes(
+                labelsNode.GetParentTransformNode(), gridNode.GetParentTransformNode(), toGrid):
+            ijkToRas = slicer.util.arrayFromVTKMatrix(toGrid) @ ijkToRas
+        else:
+            logging.warning("Static Neuro: the FastSurfer labels are under a non-linear transform: the head's "
+                            "orientation taken without it")
+        return fsr.standardOrientation(labels, ijkToRas)
+
+    @staticmethod
     def resampledArray(volume, gridNode):
         """The volume's voxels resampled (linear) onto the grid of gridNode, as a float32 array (k, j, i)."""
         dims = tuple(int(x) for x in gridNode.GetImageData().GetDimensions())
@@ -80,7 +125,9 @@ class ReviewLogicMixin:
         return removed
 
     def reviewData(self, volume, segmentation, folder=None, header=None, groupKey=normaldb.MASTER, atlas=None,
-                   referenceSegmentId=None, locked=True, progress=None, meanMask=True, age=None):
+                   referenceSegmentId=None, locked=True, progress=None, meanMask=True, age=None,
+                   brainLabels=None, closingMm=fsr.DEFAULT_SURFACE_CLOSING_MM, sspFwhmMm=fsr.DEFAULT_SSP_FWHM_MM,
+                   upright=fsr.DEFAULT_UPRIGHT):
         """The patient (a normalized volume and its regions) compared with a normal database:
         {"grid": the grid node (the group's mean map; without a database the volume), "z": voxel z map (negative
         below the mean; t = z / tFactor(n)) or None, "n", "names", "suv" {region: SUV mean}, "values" {region:
@@ -88,7 +135,12 @@ class ReviewLogicMixin:
         Ratio), "referenceMean", "fwhm", "notes", "meanMask"}. meanMask: the voxels scored only where the database
         mean is above MASK_FRACTION (5 %) of its maximum (else the brain mask alone). age: the patient's age in years,
         for the age regression group (its maps, regional values and 3D-SSP then expected at that age, the SD widened
-        to the prediction interval). None when stopped."""
+        to the prediction interval). brainLabels, closingMm, sspFwhmMm (FastSurfer regions only, display only): the
+        3D-SSP / unfolded brain surface made of the whole FastSurfer brain (brainLabels, the labels node on the T1)
+        with the sulci closed by closingMm (the rays stop where they leave that brain), and the map projected on it
+        smoothed by a Gaussian of sspFwhmMm FWHM; the head's turn found from those labels ("orientation",
+        fsr.standardOrientation: the medial views' midline from it) and, with upright, the 3D views turned with it
+        ("upright"). None when stopped."""
         notes = []
         result = {"z": None, "n": None, "reference": {}, "source": "", "ratio": False, "referenceMean": None,
                   "fwhm": 0.0, "notes": notes, "meanMask": bool(meanMask)}
@@ -114,9 +166,48 @@ class ReviewLogicMixin:
                     ratio = None
             result.setdefault("values", result["suv"])
             union = nr.unionMask(masks, values.shape)
-            hull = self.brainHull(union, atlas, grid)
-            result.update(smoothed=ratio if result["ratio"] else values, union=union, hull=hull,
-                          hemispheres=ssp.hemisphereMasks(masks, values.shape, _ijkToRas(grid), hull=hull))
+            shown = ratio if result["ratio"] else values
+            if self.regionMethodOf(segmentation) == fsr.FASTSURFER:
+                # FastSurfer regions (the patient's space; the MNI CerebrA structures do not lie on it). The 3D views
+                # only: the whole FastSurfer brain with the sulci closed (no holes where the thin cortical ribbon or
+                # an eroded white matter reference leave gaps) and the map smoothed before it is projected; the
+                # regional values above are those of the regions themselves
+                hull = union
+                if brainLabels is not None:
+                    try:
+                        brain = self.fastSurferBrainOnGrid(brainLabels, grid, float(closingMm or 0))
+                        if brain is not None and brain.shape == union.shape:
+                            hull = union | brain
+                            notes.append("3D views: the whole FastSurfer brain"
+                                         + (f", sulci closed {float(closingMm):g} mm" if closingMm else "")
+                                         + " (display only).")
+                    except Exception:       # noqa: BLE001 - the regions' union is still a brain
+                        logging.warning("Static Neuro: no FastSurfer brain for the 3D views", exc_info=True)
+                if sspFwhmMm and sspFwhmMm > 0:
+                    spacing = tuple(float(x) for x in grid.GetSpacing())[::-1]
+                    shown = normaldb.smoothMap(shown, float(sspFwhmMm), spacing)
+                    notes.append(f"3D-SSP: the map smoothed {float(sspFwhmMm):g} mm FWHM before it is projected.")
+                orientation = None
+                if brainLabels is not None:
+                    try:
+                        orientation = self.fastSurferOrientation(brainLabels, grid)
+                    except Exception:       # noqa: BLE001 - the views as the scanner had the head
+                        logging.warning("Static Neuro: no head orientation from the FastSurfer regions", exc_info=True)
+                    if orientation is not None and upright:
+                        notes.append(fsr.orientationNote(orientation))
+                    elif orientation is None:
+                        notes.append("3D views as the head lay in the scanner (its orientation not found from the "
+                                     "FastSurfer regions).")
+                result.update(rayMask=hull, closingMm=float(closingMm or 0), sspFwhmMm=float(sspFwhmMm or 0),
+                              orientation=orientation, upright=bool(upright))
+            else:
+                hull = self.brainHull(union, atlas, grid)
+            # the medial views' midline: RAS x = 0 (MNI), in the patient's space the head's own midsagittal plane
+            midline = _ijkToRas(grid)
+            if result.get("orientation") is not None:
+                midline = result["orientation"]["matrix"] @ midline
+            result.update(smoothed=shown, union=union, hull=hull,
+                          hemispheres=ssp.hemisphereMasks(masks, values.shape, midline, hull=hull))
             return result
         grid = self.loadAtlasVolume(os.path.join(folder, group["mean"]), name=f"{header['name']} mean ({groupKey})")
         sdNode = self.loadAtlasVolume(os.path.join(folder, group["sd"]), name=f"{header['name']} SD ({groupKey})")
@@ -406,7 +497,9 @@ class ReviewLogicMixin:
                                          hemispheres=result.get("hemispheres"))
         out["surface"] = surface
         ijkToRas = _ijkToRas(grid)
-        brain = result["union"]                     # each ray stops where it leaves the brain
+        brain = result.get("rayMask")              # each ray stops where it leaves the brain (FastSurfer: closed)
+        if brain is None:
+            brain = result["union"]
         out["patient"] = ssp.project(result["smoothed"], ijkToRas, surface["points"], surface["normals"], mask=brain)
         if header is None:
             return out

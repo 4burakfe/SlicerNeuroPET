@@ -13,13 +13,16 @@ import qt
 import slicer
 
 from DICOMGatedDynamicPETLib import colormaps, registration as reg
-from NeuroWorkflowLib.base import ATLAS_FILE_ATTRIBUTE, NEURO_PREFIX, _button, _vtkMatrix
+from NeuroWorkflowLib.base import ATLAS_FILE_ATTRIBUTE, NEURO_PREFIX, SEGMENT_VOLUMES_ATTRIBUTE, _button, _vtkMatrix
+from NeuroWorkflowLib.base import FASTSURFER_LABELS_ROLE
 from NeuroPETLib import credits, neuro, normaldb, neuroreview as nr, peel, staticneuro as sn
+from NeuroPETLib import fastsurfer as fsr
 
 from StaticNeuroPETLib.constants import (FUSION_TEMPLATES, NORMALIZATION_ATTRIBUTE, REVIEW_FUSION_OPACITY,
                                          REVIEW_OUTLINE_THICKNESS, REVIEW_PEEL_PET_COLORMAP, REVIEW_PET_COLORMAP,
                                          REVIEW_SCORE_OPACITY, SETTINGS_DISPLAY, SOURCE_ATTRIBUTE, STEP_REVIEW,
-                                         WARNING_STYLE)
+                                         WARNING_STYLE, DISPLAY_SETTINGS_VERSION, DISPLAY_SETTINGS_RESET,
+                                         REVIEW_OWN_COLORMAPS)
 from StaticNeuroPETLib.helpers import _sameRegion, _screenCount
 
 
@@ -28,8 +31,12 @@ class ReviewPageMixin:
 
     REVIEW_MEAN_MASK = True     # default of "Score only where the normal mean > 5 %" (Dynamic Compare: off)
     DISPLAY_SETTINGS_KEY = SETTINGS_DISPLAY     # the saved display settings (each module its own)
+    FASTSURFER_SSP_FWHM_MM = fsr.DEFAULT_SSP_FWHM_MM    # FastSurfer regions: the 3D-SSP smoothing default (Dynamic: 5)
     NO_DATABASE_TEXT = "No database: the regional values (SUV, SUVR to the reference region) only."
     COMPARE_TEXT = ("Compare with the database", "Compute the regional values")     # (with, without a database)
+    FASTSURFER_REVIEW_TEXT = ("FastSurfer regions (the patient's T1): the regional values and the structure volumes in "
+                              "the patient's space, and the 3D-SSP of the patient's own brain surface. The comparison "
+                              "with a FastSurfer normal database comes later.")
 
     # --- hooks: what the review compares (the Dynamic Neuro Compare step: a parametric map) ---------------------
     def reviewVolume(self):
@@ -37,8 +44,22 @@ class ReviewPageMixin:
         return self.volume()
 
     def _reviewHeader(self, folder):
-        """The database header the review compares with (None: regional values only)."""
+        """The database header the review compares with (None: regional values only; FastSurfer regions: not
+        compared with a database yet, Burak 2026-12-16)."""
+        if self._fastSurferReview():
+            return None
         return self._header(folder)
+
+    def _fastSurferReview(self):
+        """Whether the review is of FastSurfer regions (the patient's space, no normalization)."""
+        return self.isFastSurfer() and self.logic.regionMethodOf(self.node("Segmentation")) == fsr.FASTSURFER
+
+    def _reviewVolumesMl(self):
+        """{segment name: mL} of FastSurfer regions (the review table's 'Volume (mL)'); {} otherwise."""
+        segmentation = self.node("Segmentation")
+        if segmentation is None or self.logic.regionMethodOf(segmentation) != fsr.FASTSURFER:
+            return {}
+        return fsr.readVolumesJson(segmentation.GetAttribute(SEGMENT_VOLUMES_ATTRIBUTE))
 
     def _reviewAgeAndSex(self):
         return self.logic.ageAndSex(self.reviewVolume())
@@ -58,10 +79,14 @@ class ReviewPageMixin:
     def _reviewReady(self, volume, segmentation, header):
         """Whether Compare can run."""
         normalized = volume is not None and bool(volume.GetAttribute(NEURO_PREFIX + "Template"))
+        if self._fastSurferReview():        # the patient's space: the regions on the T1, the image registered to it
+            return volume is not None and segmentation is not None
         return normalized and segmentation is not None and (
             header is None or bool((header.get("statistics") or {}).get("groups")))
 
     def _reviewImageLine(self, volume):
+        if self._fastSurferReview():
+            return f"Image: {volume.GetName() if volume else 'none'} (the patient's space, on the T1)"
         return (f"Image: {volume.GetName() if volume else 'none'}"
                 + (" (normalized)" if volume is not None and volume.GetAttribute(NEURO_PREFIX + "Template") else ""))
 
@@ -72,6 +97,13 @@ class ReviewPageMixin:
     def _regionValueTitle(self):
         """The region table's column (and the mouse text) of the patient's regional value."""
         return "SUVmean"
+
+    def _petRowTitle(self):
+        """What the image row of the slices shows (its label): PET or SPECT."""
+        try:
+            return self.logic.imageInfo(self.reviewVolume()).get("modality") or "PET"
+        except Exception:       # noqa: BLE001
+            return "PET"
 
     def _isFusionExcluded(self, node):
         """A normalized volume that is not offered as the fusion image (the static images)."""
@@ -117,6 +149,7 @@ class ReviewPageMixin:
         self.addLabel.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
         form.addRow(self.addLabel)
         layout.addWidget(addBox)
+        self._buildMriVolumeBox(layout)         # FastSurfer mode only (NeuroWorkflowLib.mrivolume)
         layout.addStretch(1)
         self.addSubjectButton.connect("clicked()", self.onAddToDatabase)
         self.addDbCombo.connect("activated(int)", lambda i: self._onAddDatabasePicked())
@@ -150,6 +183,41 @@ class ReviewPageMixin:
             "(for maps whose values are low in much of the brain, e.g. a striatal tracer's BPnd in the cortex). "
             "Changing it compares again.")
         form.addRow(self.meanMaskCheck)
+        # FastSurfer regions: the 3D views' brain (whole, sulci closed) and the map smoothed before the 3D-SSP
+        self.fsClosingSpin = qt.QDoubleSpinBox()
+        self.fsClosingSpin.setRange(0.0, 8.0)
+        self.fsClosingSpin.setDecimals(1)
+        self.fsClosingSpin.singleStep = 0.5
+        self.fsClosingSpin.suffix = " mm"
+        self.fsClosingSpin.specialValueText = "Off"
+        self.fsClosingSpin.keyboardTracking = False
+        self.fsClosingSpin.value = fsr.DEFAULT_SURFACE_CLOSING_MM
+        self.fsClosingSpin.toolTip = (
+            "FastSurfer regions: the brain surface of the 3D-SSP and the unfolded brain is made of the whole FastSurfer "
+            "brain (cortex, white matter, subcortical structures), with the sulci closed by this distance (dilation "
+            "then erosion: the surface is not grown outward). Display only: the regional values and volumes are those "
+            "of the regions themselves.")
+        form.addRow("3D sulci closed:", self.fsClosingSpin)
+        self.fsSspFwhmSpin = qt.QDoubleSpinBox()
+        self.fsSspFwhmSpin.setRange(0.0, 10.0)
+        self.fsSspFwhmSpin.setDecimals(1)
+        self.fsSspFwhmSpin.singleStep = 0.5
+        self.fsSspFwhmSpin.suffix = " mm FWHM"
+        self.fsSspFwhmSpin.specialValueText = "Off"
+        self.fsSspFwhmSpin.keyboardTracking = False
+        self.fsSspFwhmSpin.value = self.FASTSURFER_SSP_FWHM_MM
+        self.fsSspFwhmSpin.toolTip = (
+            "FastSurfer regions: the map (SUV / SUVR, BPnd ...) smoothed by a Gaussian of this FWHM before it is "
+            "projected on the 3D-SSP surface. Display only: the slices and the regional values are not smoothed.")
+        form.addRow("3D-SSP smoothing:", self.fsSspFwhmSpin)
+        self.fsUprightCheck = qt.QCheckBox("3D views upright (head orientation from the regions)")
+        self.fsUprightCheck.checked = fsr.DEFAULT_UPRIGHT
+        self.fsUprightCheck.toolTip = (
+            "FastSurfer regions: the 3D-SSP, cut 3D and unfolded brain views turned with the patient's head, so that "
+            "they show it upright whatever its tilt in the scanner. The turn is the rigid fit of the FastSurfer "
+            "regions' centres to the same regions on the MNI template (no scaling, no warping). Display only: the "
+            "slices, values and volumes are not changed. Off: the views as the head lay in the scanner.")
+        form.addRow(self.fsUprightCheck)
         self.compareButton = _button("Compare with the database")
         form.addRow(self.compareButton)
         self.compareLabel = qt.QLabel()
@@ -196,7 +264,7 @@ class ReviewPageMixin:
         self.peelPetColorCombo.connect("currentIndexChanged(int)", lambda i: self._applyPeelPetColors())
         self.petColorCombo = qt.QComboBox()
         self.scoreColorCombo = qt.QComboBox()
-        for label in colormaps.LABELS:
+        for label in list(REVIEW_OWN_COLORMAPS) + list(colormaps.LABELS):
             self.petColorCombo.addItem(label)
         self.petColorCombo.setCurrentIndex(max(0, self.petColorCombo.findText(REVIEW_PET_COLORMAP)))
         for label in nr.SCORE_COLORMAPS:
@@ -280,11 +348,18 @@ class ReviewPageMixin:
         self.scoreBackgroundCombo.toolTip = ("Under the score slices (without the MR fusion): the PET in grey, or "
                                              "black")
         view.addRow("Score background:", self.scoreBackgroundCombo)
-        self.outlineCheck = qt.QCheckBox("Show the region outlines")
+        self.outlineCheck = qt.QCheckBox("Show the region outlines on the PET and score slices")
         self.outlineCheck.checked = False
         self.outlineCheck.toolTip = (f"The regions as {REVIEW_OUTLINE_THICKNESS} px outlines on the PET and the score "
                                      "slices. Click a region in the table to show it alone for a few seconds.")
         view.addRow(self.outlineCheck)
+        # FastSurfer regions: the MR row on top of the slices, its outlines on by default (Burak 2026-12-17)
+        self.outlineMrCheck = qt.QCheckBox("Show the region outlines on the MR slices")
+        self.outlineMrCheck.checked = True
+        self.outlineMrCheck.toolTip = (f"FastSurfer regions: the regions as {REVIEW_OUTLINE_THICKNESS} px outlines on "
+                                       "the MR row (the top row of the slices), set apart from the PET and score "
+                                       "slices.")
+        view.addRow(self.outlineMrCheck)
         self.legendCheck = qt.QCheckBox("Show the color legends")
         self.legendCheck.checked = True
         self.legendCheck.toolTip = "A color legend on the left of each row (PET, scores, 3D-SSP)"
@@ -339,6 +414,9 @@ class ReviewPageMixin:
 
         self.compareButton.connect("clicked()", self.onCompare)
         self.meanMaskCheck.connect("toggled(bool)", lambda on: self._onMeanMaskChanged())
+        self.fsClosingSpin.connect("valueChanged(double)", lambda v: self._onFastSurferDisplayChanged())
+        self.fsSspFwhmSpin.connect("valueChanged(double)", lambda v: self._onFastSurferDisplayChanged())
+        self.fsUprightCheck.connect("toggled(bool)", self._onFastSurferUprightChanged)
         self.groupCombo.connect("activated(int)", lambda i: setattr(self, "_groupChosen", True))
         self.scoreCombo.connect("currentIndexChanged(int)", lambda i: self._showScores())
         self.petColorCombo.connect("currentIndexChanged(int)", lambda i: self._applyPetDisplay())
@@ -362,6 +440,7 @@ class ReviewPageMixin:
                                                                           self._assignReviewViews()))
         self.scoreBackgroundCombo.connect("currentIndexChanged(int)", lambda i: self._assignReviewViews())
         self.outlineCheck.connect("toggled(bool)", lambda on: self._assignReviewViews())
+        self.outlineMrCheck.connect("toggled(bool)", lambda on: self._assignReviewViews())
         self.legendCheck.connect("toggled(bool)", lambda on: (self._updateLegends(), self._showSsp()))
         self.tableDefaultCheck.connect("toggled(bool)", lambda on: self._onTableDefault())
         self.anatomyWindowRange.connect("valuesChanged(double,double)", lambda a, b: self._applyAnatomyDisplay())
@@ -444,12 +523,14 @@ class ReviewPageMixin:
                 "scoreStyle": self.scoreStyleCombo, "scoreMask": self.scoreMaskCombo, "greyMatter": self.gmSpin,
                 "uptake": self.uptakeSpin, "hideBelow": self.hideBelowSpin, "meanMask": self.meanMaskCheck,
                 "scoreBackground": self.scoreBackgroundCombo, "outlines": self.outlineCheck,
+                "mrOutlines": self.outlineMrCheck,
                 "legends": self.legendCheck, "table": self.tableDefaultCheck, "sspMap": self.sspMapCombo, "sspSource": self.sspSourceCombo,
                 "sspColors": self.sspColorCombo, "sspMaximum": self.sspMaximumSpin,
                 "sspPatientColors": self.sspPatientColorCombo, "sspLighting": self.sspLightingCheck,
                 "sspOutlines": self.sspOutlineCheck,
                 "fusionOpacity": self.fusionOpacity, "scoreOpacity": self.scoreOpacity,
-                "peelPetColors": self.peelPetColorCombo}
+                "peelPetColors": self.peelPetColorCombo, "fastSurferClosing": self.fsClosingSpin,
+                "fastSurferSspFwhm": self.fsSspFwhmSpin, "fastSurferUpright": self.fsUprightCheck}
 
     def _displayValues(self):
         values = {}
@@ -489,12 +570,21 @@ class ReviewPageMixin:
 
     def _savedDisplay(self):
         try:
-            return json.loads(str(qt.QSettings().value(self.DISPLAY_SETTINGS_KEY) or "") or "{}")
+            values = json.loads(str(qt.QSettings().value(self.DISPLAY_SETTINGS_KEY) or "") or "{}")
         except ValueError:
             return {}
+        if not isinstance(values, dict):
+            return {}
+        version = values.pop("version", 1)
+        for since, keys in DISPLAY_SETTINGS_RESET.items():      # defaults changed since they were saved: the new ones
+            if version < since:
+                for key in keys:
+                    values.pop(key, None)
+        return values
 
     def onSaveDisplay(self):
-        qt.QSettings().setValue(self.DISPLAY_SETTINGS_KEY, json.dumps(self._displayValues()))
+        values = dict(self._displayValues(), version=DISPLAY_SETTINGS_VERSION)
+        qt.QSettings().setValue(self.DISPLAY_SETTINGS_KEY, json.dumps(values))
         slicer.util.showStatusMessage("Static Neuro: display settings saved as the defaults", 3000)
 
     def onRestoreDisplay(self):
@@ -526,6 +616,8 @@ class ReviewPageMixin:
                                                   "Database Manager."))
             elif stats.get("stale"):
                 lines.append(WARNING_STYLE.format("Subjects were added after the mean / SD maps were computed."))
+        elif self._fastSurferReview():
+            lines.append(self.FASTSURFER_REVIEW_TEXT)
         else:
             lines.append(self.NO_DATABASE_TEXT)
         result = self.reviewResult
@@ -537,6 +629,77 @@ class ReviewPageMixin:
         self.compareButton.text = self.COMPARE_TEXT[0 if header is not None else 1]
         self.compareButton.enabled = bool(self._reviewReady(volume, segmentation, header))
         self._fillFusionSources()
+        self._syncScoreRows(not self._fastSurferReview())
+        self._syncFastSurferDisplayRows(self._fastSurferReview())
+        if hasattr(self, "_updateMriVolumeBox"):
+            self._updateMriVolumeBox()
+
+    # the settings of the scores against a database (hidden with FastSurfer regions: no database compared yet)
+    SCORE_ROW_WIDGETS = ("groupCombo", "scoreCombo", "meanMaskCheck", "scoreMaximumSpin", "scoreSideCombo",
+                         "thresholdSpin", "scoreStyleCombo", "scoreMaskCombo", "gmSpin", "uptakeSpin", "hideBelowSpin",
+                         "scoreBackgroundCombo", "scoreOpacity")
+
+    def _syncScoreRows(self, shown):
+        """The score settings' rows (with their labels) shown or hidden."""
+        if getattr(self, "_scoreRowsShown", True) == shown:
+            return
+        self._scoreRowsShown = shown
+        for name in self.SCORE_ROW_WIDGETS:
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            widget.visible = shown
+            parent = widget.parentWidget()
+            layout = parent.layout() if parent is not None else None
+            if layout is not None and layout.inherits("QFormLayout"):
+                label = layout.labelForField(widget)
+                if label is not None:
+                    label.visible = shown
+
+    FASTSURFER_DISPLAY_WIDGETS = ("fsClosingSpin", "fsSspFwhmSpin", "fsUprightCheck", "outlineMrCheck")
+
+    def _syncFastSurferDisplayRows(self, shown):
+        """The FastSurfer 3D display rows (sulci closed, 3D-SSP smoothing) shown only with FastSurfer regions."""
+        if getattr(self, "_fastSurferDisplayShown", None) == shown:
+            return
+        self._fastSurferDisplayShown = shown
+        for name in self.FASTSURFER_DISPLAY_WIDGETS:
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            widget.visible = shown
+            parent = widget.parentWidget()
+            layout = parent.layout() if parent is not None else None
+            if layout is not None and layout.inherits("QFormLayout"):
+                label = layout.labelForField(widget)
+                if label is not None:
+                    label.visible = shown
+
+    def _fastSurferDisplayValues(self):
+        return (round(float(self.fsClosingSpin.value), 3), round(float(self.fsSspFwhmSpin.value), 3))
+
+    def _onFastSurferDisplayChanged(self):
+        """The FastSurfer 3D display settings change the 3D-SSP surface and projection: compare again when there is a
+        comparison of FastSurfer regions made with other values."""
+        result = self.reviewResult
+        if (result is not None and result.get("rayMask") is not None
+                and (round(result.get("closingMm", -1.0), 3), round(result.get("sspFwhmMm", -1.0), 3))
+                != self._fastSurferDisplayValues()
+                and getattr(self, "current", None) == STEP_REVIEW and self.compareButton.enabled):
+            self.onCompare()
+
+    def _onFastSurferUprightChanged(self, upright):
+        """The 3D views turned with the head or not: the comparison's turn (found once) kept, only the views set up
+        again."""
+        result = self.reviewResult
+        if result is None or result.get("rayMask") is None:
+            return
+        result["upright"] = bool(upright)
+        try:
+            self._setupSspViews(fit=True)
+            self._setupPeelViews(fit=True)
+        except Exception:       # noqa: BLE001 - the views as they were
+            logging.warning("Static Neuro: the 3D views not turned", exc_info=True)
 
     def _fillGroups(self, header, age):
         key = (json.dumps((header or {}).get("statistics"), sort_keys=True, default=str), age)
@@ -569,6 +732,9 @@ class ReviewPageMixin:
         skip = {n.GetID() for n in (self.reviewVolume(), getattr(self, "greyPetNode", None),
                                     getattr(self, "rainbowPetNode", None), self.scoreNode)
                 if n is not None}
+        if self._fastSurferReview():        # the patient's space: the T1 and the sequences lying on it
+            nodes = [self.anatomy()] + list(self.extraVolumes() if hasattr(self, "extraVolumes") else [])
+            return [n for n in nodes if n is not None and slicer.mrmlScene.IsNodePresent(n) and n.GetID() not in skip]
         nodes = []
         for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"):
             if (node.GetID() in skip or node.IsA("vtkMRMLLabelMapVolumeNode") or node.GetHideFromEditors()
@@ -587,6 +753,8 @@ class ReviewPageMixin:
                 self.contrast()[0] == "CT" else "Patient"
             wanted.append((f"node:{node.GetID()}", f"{what}: {node.GetName()}"))
         for key, title, _ in neuro.TEMPLATES:
+            if self._fastSurferReview():        # the MNI templates do not lie on the patient's space
+                break
             if key in FUSION_TEMPLATES and key in (self.atlas or {}):
                 wanted.append((f"template:{key}", f"MNI template {title}"))
         if [(self.fusionSourceCombo.itemData(i), self.fusionSourceCombo.itemText(i))
@@ -639,7 +807,11 @@ class ReviewPageMixin:
         try:
             result = self.logic.reviewData(volume, segmentation, folder if header is not None else None, header,
                                            groupKey, self.atlas, referenceId, self._locked(), progress,
-                                           meanMask=bool(self.meanMaskCheck.checked), age=age)
+                                           meanMask=bool(self.meanMaskCheck.checked), age=age,
+                                           brainLabels=self.node(FASTSURFER_LABELS_ROLE) if self._fastSurferReview()
+                                           else None, closingMm=float(self.fsClosingSpin.value),
+                                           sspFwhmMm=float(self.fsSspFwhmSpin.value),
+                                           upright=bool(self.fsUprightCheck.checked))
             if result is not None:
                 result = self._adjustReviewResult(result)
             if result is not None:
@@ -664,7 +836,10 @@ class ReviewPageMixin:
         if result is None:
             self.compareLabel.text = "Stopped."
             return
-        result.update(volume=volume, header=header, groupKey=groupKey, segmentation=segmentation)
+        result.update(volume=volume, header=header, groupKey=groupKey, segmentation=segmentation,
+                      volumes=self._reviewVolumesMl())
+        if self._fastSurferReview():
+            result["notes"].append("FastSurfer regions in the patient's space: no comparison with a database yet.")
         self.reviewResult = result
         self._brightnessCache = None        # of the comparison before
         self._makeScoreNode()
@@ -688,6 +863,11 @@ class ReviewPageMixin:
         lines.extend(result["notes"])
         self.compareLabel.text = " ".join(lines)
         self.refresh()
+        if hasattr(self, "_autoMriVolumeCompare"):
+            try:
+                self._autoMriVolumeCompare()        # FastSurfer + MRI volume database: the volumes too
+            except Exception:       # noqa: BLE001 - the PET comparison stands
+                logging.exception("Neuro: the MRI volume comparison failed")
 
     def _onMeanMaskChanged(self):
         """The 5 % mean mask changes the voxels scored: compare again when there is a comparison (with a database)."""
@@ -709,10 +889,13 @@ class ReviewPageMixin:
         meanMask = bool(self.meanMaskCheck.checked)
         if (result is not None and result.get("volume") is volume and result.get("header") == header
                 and result.get("segmentation") is segmentation
-                and (header is None or result.get("meanMask", True) == meanMask)):
+                and (header is None or result.get("meanMask", True) == meanMask)
+                and (result.get("rayMask") is None or (round(result.get("closingMm", -1.0), 3),
+                                                        round(result.get("sspFwhmMm", -1.0), 3))
+                     == self._fastSurferDisplayValues())):
             return
         key = (volume.GetID() if volume else "", segmentation.GetID() if segmentation else "", folder,
-               json.dumps(header, sort_keys=True, default=str), meanMask)
+               json.dumps(header, sort_keys=True, default=str), meanMask, self._fastSurferDisplayValues())
         if self._autoCompared == key:
             return
         self._autoCompared = key
@@ -725,8 +908,9 @@ class ReviewPageMixin:
         chosen = getattr(self, "_addDbChosen", False)
         self.addDbCombo.blockSignals(True)
         self.addDbCombo.clear()
+        method = self.regionMethod() if hasattr(self, "regionMethod") else fsr.ATLAS
         for folder, header, rank, _ in self.databaseRows:
-            if header.get("kind") != normaldb.USER_DEFINED:
+            if header.get("kind") != normaldb.USER_DEFINED or not fsr.methodFits(method, header):
                 continue
             self.addDbCombo.addItem(("! " if rank else "") + f"{header.get('name')} (n = "
                                     f"{normaldb.subjectCount(folder, header)})", folder)
@@ -801,8 +985,18 @@ class ReviewPageMixin:
                                            if volume is not None else "")
             self._fillAddReferences()
             normalized = volume is not None and bool(volume.GetAttribute(NEURO_PREFIX + "Template"))
-            self.addSubjectButton.enabled = (normalized and self.addDbCombo.count > 0
+            fastSurfer = self._fastSurferReview()
+            self.addSubjectButton.enabled = ((normalized or fastSurfer) and self.addDbCombo.count > 0
                                              and self.addReferenceCombo.count > 0)
+            if fastSurfer:
+                anatomy = self.anatomy()
+                self.addAnatomyCheck.enabled = anatomy is not None
+                self.addAnatomyCheck.text = (f"Add the T1 too ('{anatomy.GetName()}')" if anatomy is not None else
+                                             "Add the T1 too (none)")
+                if self.addDbCombo.count == 0 and not self.addLabel.text:
+                    self.addLabel.text = ("No user defined FastSurfer database in the database folder (create one in "
+                                          "the Neuro PET Database Manager, Region method FastSurfer).")
+                return
             anatomy = self._normalizedAnatomy()
             self.addAnatomyCheck.enabled = anatomy is not None
             self.addAnatomyCheck.text = (f"Add the CT/MR too ('{anatomy.GetName()}')" if anatomy is not None else
@@ -846,6 +1040,9 @@ class ReviewPageMixin:
         folder = self.addDbCombo.currentData or ""
         header = self._header(folder)
         if volume is None or header is None:
+            return
+        if fsr.isFastSurfer(header) or self._fastSurferReview():
+            self._addFastSurferSubject(volume, folder, header)
             return
         subjectId = self.subjectIdEdit.text.strip()
         if not subjectId:
@@ -921,3 +1118,81 @@ class ReviewPageMixin:
         self.addLabel.text = (f"'{subjectId}' added to '{header['name']}' (now {count} subjects; reference mean "
                               f"{float(row['referenceMean']):.4g}). Its mean / SD maps are out of date: compute them "
                               "again in the Neuro PET Database Manager.")
+
+    def _addFastSurferSubject(self, volume, folder, header):
+        """Add to a FastSurfer database (Burak 2026-12-16): no maps; the regional values of the image in the
+        patient's space (SUV, SUVR to the reference region picked), the structure volumes, the regions and the T1."""
+        segmentation = self.node("Segmentation")
+        if not fsr.isFastSurfer(header):
+            slicer.util.errorDisplay(f"'{header['name']}' is an atlas database: FastSurfer regions are added to "
+                                     "FastSurfer databases only.", windowTitle="Add to database")
+            return
+        if self.logic.regionMethodOf(segmentation) != fsr.FASTSURFER:
+            slicer.util.errorDisplay(f"'{header['name']}' is a FastSurfer database: make the FastSurfer regions "
+                                     "(Data step 'Regions: FastSurfer', then step 4) first.",
+                                     windowTitle="Add to database")
+            return
+        subjectId = self.subjectIdEdit.text.strip()
+        if not subjectId:
+            slicer.util.warningDisplay("Type the subject ID.", windowTitle="Add to database")
+            return
+        segmentation, segmentId, referenceName = self._addReference(folder, header)
+        if segmentId is None:
+            slicer.util.errorDisplay("Pick the reference region (make the FastSurfer regions in step 4).",
+                                     windowTitle="Add to database")
+            return
+        age, sex = self.logic.ageAndSex(volume)
+        info = self.logic.imageInfo(volume)
+        notes = []
+        rank, problems = sn.databaseMatch(header, info)
+        if problems:
+            notes.append("The database differs from the image: " + "; ".join(problems) + ".")
+        notes.extend(sn.unitWarnings(info, header))
+        expected = sn.regionSettings(folder, header)["referenceTitle"]
+        if expected and not _sameRegion(referenceName, expected):
+            notes.append(f"The reference region '{referenceName}' is not the database's ({expected}).")
+        settings, wanted = fsr.fastSurferSettings(header), {
+            "cortexGrowMm": segmentation.GetAttribute("DeepNeuroSeg.CortexGrowMm"),
+            "growInto": segmentation.GetAttribute("DeepNeuroSeg.CortexGrowInto")}
+        if wanted["cortexGrowMm"] not in (None, "") and abs(
+                float(wanted["cortexGrowMm"]) - float(settings.get("cortexGrowMm") or 0)) > 1e-6:
+            notes.append(f"Cortex grown {float(wanted['cortexGrowMm']):g} mm, the database "
+                         f"{float(settings.get('cortexGrowMm') or 0):g} mm.")
+        if self.logic.regionsEdited(segmentation):
+            notes.append("The regions were edited by hand: the edited regions are stored with the subject.")
+        anatomy = self.anatomy()
+        if anatomy is not None and not self.logic.petInAnatomySpace(volume, anatomy):
+            notes.append(f"The image is not registered to '{anatomy.GetName()}' (CT/MR step).")
+        if age is None:
+            notes.append("The age is not known.")
+        replace = normaldb.hasSubject(folder, subjectId)
+        if replace:
+            notes.append(f"Subject '{subjectId}' is already in the database: it will be replaced.")
+        storeAnatomy = anatomy is not None and self.addAnatomyCheck.checked
+        text = (f"Add '{volume.GetName()}' to '{header['name']}' as '{subjectId}'?\n\nFastSurfer database: the "
+                "regional values (SUV, SUVR), the structure volumes, the regions" + (" and the T1" if storeAnatomy
+                                                                                   else "") + " are stored (no maps).")
+        if notes:
+            text += "\n\n" + "\n".join("- " + n for n in notes)
+        if not slicer.util.confirmOkCancelDisplay(text, windowTitle="Add to database"):
+            return
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            placement = None
+            if storeAnatomy:
+                placement = {"how": ("registered in step 2" if self.logic.petInAnatomySpace(volume, anatomy)
+                                     else "taken as aligned (PET/MR)"), "file": anatomy.GetName()}
+            row = self.logic.addFastSurferSubject(
+                folder, header, volume, subjectId, age, sex, segmentation, segmentId, referenceName,
+                volumes=self.logic.fastSurferVolumes(segmentation), replace=replace,
+                anatomy=anatomy if storeAnatomy else None, contrast=fsr.CONTRAST, placement=placement)
+        except Exception as error:
+            logging.exception("Static Neuro: could not add the subject (FastSurfer)")
+            slicer.util.errorDisplay(f"Could not add the patient to the database:\n{error}")
+            return
+        finally:
+            qt.QApplication.restoreOverrideCursor()
+        self._fillDatabases(force=True)
+        count = normaldb.subjectCount(folder, normaldb.readHeader(folder))
+        self.addLabel.text = (f"'{subjectId}' added to '{header['name']}' (now {count} subjects; reference mean "
+                              f"{float(row['referenceMean']):.4g}; regional values and volumes stored).")

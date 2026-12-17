@@ -23,11 +23,11 @@ from StaticNeuroPETLib.constants import ICON_PATH
 class ModelingToolbarMixin:
     """The Modeling step's toolbar row of DynamicNeuroPETWidget."""
 
-    def _modelingWidget(self):
+    def _modelingStepWidget(self):
         return self.stepWidget(STEP_MODEL) if hasattr(self, "stepWidget") else None
 
     def _modelingSession(self):
-        modeling = self._modelingWidget()
+        modeling = self._modelingStepWidget()
         return getattr(modeling, "session", None) if modeling is not None else None
 
     # --- the row --------------------------------------------------------------------------------------------------
@@ -143,7 +143,7 @@ class ModelingToolbarMixin:
 
     def _connectModelingChecks(self):
         """The toolbar's check buttons follow the Modeling panel's checks (once its widget exists)."""
-        modeling = self._modelingWidget()
+        modeling = self._modelingStepWidget()
         if modeling is None or getattr(self, "_modelingChecksConnected", None) is modeling:
             return
         for name in ("allCurvesCheck", "segmentsCheck"):
@@ -153,7 +153,7 @@ class ModelingToolbarMixin:
         self._modelingChecksConnected = modeling
 
     def _syncModelingActions(self):
-        modeling = self._modelingWidget()
+        modeling = self._modelingStepWidget()
         for action, name in ((getattr(self, "_allCurvesAction", None), "allCurvesCheck"),
                              (getattr(self, "_modelSegmentsAction", None), "segmentsCheck")):
             check = getattr(modeling, name, None) if modeling is not None else None
@@ -172,7 +172,7 @@ class ModelingToolbarMixin:
                 action.setChecked(on)
 
     def _setModelingCheck(self, name, on):
-        modeling = self._modelingWidget()
+        modeling = self._modelingStepWidget()
         check = getattr(modeling, name, None) if modeling is not None else None
         if check is not None:
             check.checked = bool(on)
@@ -197,7 +197,7 @@ class ModelingToolbarMixin:
 
     def _fillOrientationMenu(self, menu):
         menu.clear()
-        modeling = self._modelingWidget()
+        modeling = self._modelingStepWidget()
         combo = getattr(modeling, "orientationCombo", None) if modeling is not None else None
         if combo is None:
             menu.addAction("Open the Modeling step first").enabled = False
@@ -209,7 +209,7 @@ class ModelingToolbarMixin:
 
     def _fillModelingColorMenu(self, menu):
         menu.clear()
-        modeling = self._modelingWidget()
+        modeling = self._modelingStepWidget()
         if modeling is None:
             menu.addAction("Open the Modeling step first").enabled = False
             return

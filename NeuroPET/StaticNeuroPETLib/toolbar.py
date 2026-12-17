@@ -153,9 +153,14 @@ class ToolbarMixin:
         self._reviewToolActions.append(table)
         self._updateReviewTools()
 
-    def _outlineChecks(self):
-        return [check for check in (getattr(self, "outlineCheck", None), getattr(self, "sspOutlineCheck", None))
-                if check is not None]
+    def _outlineChecks(self, shownOnly=False):
+        """The outline check boxes the Segments button sets: the slices', the 3D-SSP's and the MR row's (the MR one
+        counted for the button's state only while the MR row is shown)."""
+        checks = [getattr(self, "outlineCheck", None), getattr(self, "sspOutlineCheck", None)]
+        mr = getattr(self, "outlineMrCheck", None)
+        if mr is not None and (not shownOnly or (hasattr(self, "_mrRowShown") and self._mrRowShown())):
+            checks.append(mr)
+        return [check for check in checks if check is not None]
 
     def _showAllOutlines(self, on):
         """The Segments button: the region outlines on the slices and on the 3D-SSP together."""
@@ -179,7 +184,7 @@ class ToolbarMixin:
         fusion check (off and greyed out without an anatomical image)."""
         action = getattr(self, "_segmentsAction", None)
         if action is not None:
-            on = any(check.checked for check in self._outlineChecks())
+            on = any(check.checked for check in self._outlineChecks(shownOnly=True))
             if action.checked != on:
                 action.setChecked(on)
         action, check = getattr(self, "_fusionAction", None), getattr(self, "fusionCheck", None)
@@ -304,10 +309,13 @@ class ToolbarMixin:
         pets = ((("PET (unfolded maps)", self.peelPetColorCombo, colormaps.LABELS),) if shown in nr.PEEL_LAYOUTS
                 else ())
         if shown != nr.LAYOUT_PEEL:         # the review's own PET slices (also in the dual unfolded brain layout)
-            pets = (("PET", self.petColorCombo, colormaps.LABELS),) + pets
+            pets = (("PET", self.petColorCombo, [self.petColorCombo.itemText(i)
+                                                 for i in range(self.petColorCombo.count)]),) + pets
         for title, combo, labels in pets + (("Scores (slices)", self.scoreColorCombo, nr.SCORE_COLORMAPS),
                                             ("3D-SSP scores", self.sspColorCombo, nr.SCORE_COLORMAPS),
-                                            ("3D-SSP patient values", self.sspPatientColorCombo, colormaps.LABELS)):
+                                            ("3D-SSP patient values", self.sspPatientColorCombo,
+                                             [self.sspPatientColorCombo.itemText(i)
+                                              for i in range(self.sspPatientColorCombo.count)])):
             sub = menu.addMenu(title)
             for label in labels:
                 self._menuChoice(sub, label, combo.currentText == label,

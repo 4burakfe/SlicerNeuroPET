@@ -12,7 +12,7 @@ import json
 from NeuroPETLib import normaldb
 
 # the models the Compare step makes maps of: reference tissue models (a database's models, normaldb.KINETIC_MAPS)
-COMPARE_MODELS = tuple(normaldb.KINETIC_MAPS)
+COMPARE_MODELS = tuple(normaldb.REFERENCE_MODELS)   # plasma input models: not in the Compare step yet
 TIME_MANUAL = "manual"              # DynamicPETModeling's typed injection time
 # the regional value of a region: its TAC fitted with the model (default), or the mean of the voxel map in it
 REGION_TAC_FIT, REGION_VOXEL_MEAN = normaldb.REGION_TAC_FIT, normaldb.REGION_VOXEL_MEAN
@@ -204,3 +204,35 @@ def defaultMap(model, available=None):
 def regionValueTitle(mapName, how):
     """The region table's value column: 'BPnd (TAC fit)' or 'BPnd mean'."""
     return f"{mapName} (TAC fit)" if how == REGION_TAC_FIT else f"{mapName} mean"
+
+
+# how the regions and the reference region of a patient were drawn: from the atlas as they are, or edited by hand in
+# the Segment Editor (Regions step: Load regions and edit); kept with a database subject (normaldb.SUBJECT_COLUMNS)
+REFERENCE_ATLAS, REFERENCE_MANUAL = "atlas", "manual"
+
+
+def referenceKind(edited):
+    """'manual' for regions edited by hand, else 'atlas'."""
+    return REFERENCE_MANUAL if edited else REFERENCE_ATLAS
+
+
+def referenceText(name, edited=False, volumeMl=None):
+    """'Cerebellum Gray Matter (reference) (atlas)' or '... (manual, 31.2 mL)': the reference region, how it was
+    drawn and its volume (when known)."""
+    try:
+        volume = float(volumeMl)
+    except (TypeError, ValueError):
+        volume = None
+    size = f", {volume:.1f} mL" if volume is not None and volume == volume and volume >= 0 else ""
+    return f"{name or '(no reference)'} ({referenceKind(edited)}{size})"
+
+
+def editedSubjectFields(edited, regionsFile="", volumeMl=None):
+    """The subjects.csv / fits.json fields of how a subject's regions were drawn: {"regionsEdited": "1" / "",
+    "regionsFile", "referenceKind", "referenceVolumeMl"}."""
+    try:
+        volume = "" if volumeMl is None else f"{float(volumeMl):.4g}"
+    except (TypeError, ValueError):
+        volume = ""
+    return {"regionsEdited": "1" if edited else "", "regionsFile": regionsFile or "",
+            "referenceKind": referenceKind(edited), "referenceVolumeMl": volume}

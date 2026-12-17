@@ -43,6 +43,7 @@ from NeuroPETLib import requireBaseExtension  # noqa: E402
 requireBaseExtension()     # the PET4D extension's modules (DICOMGatedDynamicPET folder) on sys.path
 from DICOMGatedDynamicPETLib import dynamicviews  # noqa: E402
 from NeuroPETLib import credits, dbdownload, dbfilter, neuro, normaldb  # noqa: E402
+from NeuroPETLib import fastsurfer as fsr  # noqa: E402
 from NeuroPETLib import neuroreview as nr  # noqa: E402
 from NeuroPETLib import ssp  # noqa: E402
 from NeuroPETLib import staticneuro as sn  # noqa: E402
@@ -53,11 +54,14 @@ SETTINGS_ROOT = "DICOMGatedDynamicPET/NeuroDatabase/RootFolder"
 SETTINGS_BATCH_FOLDER = "DICOMGatedDynamicPET/NeuroDatabase/BatchFolder"
 COLUMNS = (("name", "Name"), ("kind", "Type"), ("modality", "Modality"), ("nuclide", "Nuclide"), ("tracer", "Tracer"),
            ("subjects", "Subjects"), ("reference", "Reference region"), ("registration", "Registration"),
-           ("segmentation", "Segmentation"), ("ageModel", "Age effect"), ("statistics", "Mean / SD"),
+           ("segmentation", "Segmentation"), ("regionMethod", "Region method"), ("ageModel", "Age effect"),
+           ("statistics", "Mean / SD"),
            ("version", "Version"), ("created", "Created"))
 DYNAMIC_COLUMNS = (("name", "Name"), ("kind", "Type"), ("nuclide", "Nuclide"), ("tracer", "Tracer"),
                    ("model", "Model and maps"), ("subjects", "Subjects"), ("reference", "Reference region"),
-                   ("registration", "Registration"), ("ageGroups", "Age groups"), ("statistics", "Mean / SD"), ("version", "Version"),
+                   ("regionMethod", "Region method"), ("editedRegions", "Edited regions"),
+                   ("registration", "Registration"), ("ageGroups", "Age groups"), ("statistics", "Mean / SD"),
+                   ("version", "Version"),
                    ("created", "Created"))
 DEFAULT_SMOOTHING_MM = 8.0
 
@@ -164,6 +168,9 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
         file's format) and set header["referenceMask"]. Global: the brain mask of its space; a region of its region
         atlas: that region, both sides; custom: a copy of the file."""
         import shutil
+        if fsr.isFastSurfer(header):    # the regions of each subject's own T1: no mask in a template space
+            header["referenceMask"] = ""
+            return ""
         key = header.get("referenceRegion")
         if key == normaldb.REF_CUSTOM:
             if not customPath or not os.path.isfile(customPath):
@@ -630,6 +637,8 @@ class NeuroPETDatabaseManagerLogic(ScriptedLoadableModuleLogic):
             self._dropPendingRegions(folder)
             if os.path.isfile(stored):
                 os.remove(stored)
+        # the subjects' CT / MR means (as in a static database; e.g. the T1 of the normals)
+        header["statistics"]["anatomy"] = self._writeAnatomyMeans(folder, header, subjects, old.get("anatomy"))
         header["subjectAges"] = normaldb.ageSummary(s.get("age") for s in subjects)
         normaldb.writeHeader(folder, header)
         self.forgetLoaded(folder)
@@ -853,6 +862,18 @@ class HeaderForm:
             self._buildKinetics(outer)
         refBox = qt.QGroupBox("Reference region and regions" if dynamic else "Normalization")
         refForm = qt.QFormLayout(refBox)
+        # how the regions are made (Burak 2026-12-16): an atlas after the normalization, or FastSurfer on each
+        # subject's own T1 (no normalization, no voxel maps: regional values and the structures' volumes)
+        self.regionMethodCombo = qt.QComboBox()
+        for key, title in fsr.REGION_METHODS:
+            self.regionMethodCombo.addItem(title, key)
+        self.regionMethodCombo.toolTip = (
+            "Atlas: the subjects are normalized to the space and the regions of its atlas are used (voxel maps and "
+            "regional values). FastSurfer: the regions come from each subject's own T1 MR (FastSurferVINN, "
+            "DeepNeuroSeg extension); no normalization and no voxel maps: the regional values and the volumes of the "
+            "structures are stored. A workflow takes only the databases of its region method. Fixed once the database "
+            "is made.")
+        refForm.addRow("Region method:", self.regionMethodCombo)
         self.segmentationCombo = qt.QComboBox()
         self.segmentationCombo.toolTip = ("Segmentation the regions come from (those of the space: the extension's "
                                           "and those of your atlas folder, ~/NeuroPET/Atlas/Segmentation).")
@@ -864,13 +885,13 @@ class HeaderForm:
         refForm.addRow("Grouping:", self.groupingCombo)
         self.referenceCombo = qt.QComboBox()
         self.referenceCombo.toolTip = (("Reference region of the kinetic model (no specific binding): a region of the "
-                                        "segmentation and grouping above (both sides together), the centrum "
-                                        "semiovale (drawn in CerebrA and CerebrA PET: for tracers binding in "
+                                        "segmentation and grouping above (both sides together), the cerebral "
+                                        "white matter (drawn in CerebrA and CerebrA PET: for tracers binding in "
                                         "all grey matter, e.g. [11C]UCB-J) or a custom mask file. Its mask is copied "
                                         "into the database.") if dynamic else
                                        "Region the images are divided by (SUVR): the whole brain, a region of the "
-                                       "segmentation and grouping above (both sides together), the centrum semiovale "
-                                       "(drawn in CerebrA and CerebrA PET, else from the space's white matter "
+                                       "segmentation and grouping above (both sides together), the cerebral white "
+                                       "matter (drawn in CerebrA and CerebrA PET, else the centrum semiovale from the space's white matter "
                                        "map: for tracers binding in all grey matter, e.g. [11C]UCB-J) or a custom mask "
                                        "file. Its mask is copied into the database.")
         refForm.addRow("Reference region:", self.referenceCombo)
@@ -924,9 +945,12 @@ class HeaderForm:
             self.mapTypeCombo.toolTip = ("What the mean / SD maps hold: PET SUVR (divided by the reference) or SUV, "
                                          "SPECT ratio (counts divided by the reference) or counts.")
             refForm.addRow("Map type:", self.mapTypeCombo)
+            self.regionMethodCombo.enabled = False      # a predefined database holds mean / SD maps: atlas only
         outer.addWidget(refBox)
+        self.regionMethodCombo.connect("currentIndexChanged(int)", lambda i: self._onRegionMethodChanged())
 
         normBox = qt.QGroupBox("Spatial normalization (to the space)")
+        self.normBox = normBox
         normBox.toolTip = ("How the subjects are normalized to the template space. The Neuro workflows take it as the "
                            "default when this database is picked and warn when a patient is normalized otherwise "
                            "(never blocked). Left 'Not specified', the first subject added sets it.")
@@ -1073,9 +1097,12 @@ class HeaderForm:
         self.modelCombo = qt.QComboBox()
         for key, title in normaldb.KINETIC_MODELS:
             self.modelCombo.addItem(title, key)
-        self.modelCombo.toolTip = ("Reference tissue models only (an image derived plasma input does not compare "
-                                   "between subjects). SRTM (default): BPnd, R1 and k2 maps by basis functions; "
-                                   "Logan plot: DVR and BPnd from t* on; SUVR: the ratio in a late time window.")
+        self.modelCombo.toolTip = ("Reference tissue models: SRTM2 / SRTM (BPnd, R1, k2 maps by basis functions), "
+                                   "Logan plot (DVR, BPnd from t* on), SUVR (the ratio in a late time window). "
+                                   "Arterial plasma input (AIF) models: Logan plot (VT, DVR to the reference region), "
+                                   "1TC (VT, K1, DVR), Patlak (Ki, KiR, MRGlu); every series needs its blood data "
+                                   "(BIDS *_blood.tsv or an input function in the blood folders) and is refused "
+                                   "without it.")
         form.addRow("Model:", self.modelCombo)
         self.mapsLabel = qt.QLabel()
         self.mapsLabel.toolTip = "The database keeps every voxel map of its model."
@@ -1111,6 +1138,39 @@ class HeaderForm:
         self.k2refSpin.toolTip = "Logan plot: k2' of the reference region (optional term; 0: not used)"
         self.k2refLabel = qt.QLabel("k2' (reference):")
         form.addRow(self.k2refLabel, self.k2refSpin)
+        self.endSpin = qt.QDoubleSpinBox()
+        self.endSpin.setRange(0, 1000)
+        self.endSpin.setDecimals(1)
+        self.endSpin.suffix = " min"
+        self.endSpin.specialValueText = "Whole series"
+        self.endSpin.toolTip = ("The frames ending after this time are left out of every fit (e.g. 90-120 min for a "
+                                "tracer whose radiometabolites enter the brain late); 0: the whole series")
+        form.addRow("Scan end:", self.endSpin)
+        self.bloodFoldersEdit = qt.QLineEdit()
+        self.bloodFoldersEdit.placeholderText = "e.g. derivatives/idif_aorta (; between folders)"
+        self.bloodFoldersEdit.toolTip = ("Plasma input models: folders of the BIDS dataset (relative to it) searched "
+                                         "for a series' input function besides its own pet/ folder (*_blood.tsv); "
+                                         "a modeled input function there wins over the raw samples")
+        self.bloodFoldersLabel = qt.QLabel("Blood folders:")
+        form.addRow(self.bloodFoldersLabel, self.bloodFoldersEdit)
+        patlakRow = qt.QHBoxLayout()
+        self.mrGluCheck = qt.QCheckBox("MRGlu map, LC")
+        self.mrGluCheck.toolTip = ("Patlak: also keep MRGlu = Ki x glucose / LC x 100 (umol/100 ml/min); every "
+                                   "subject needs its blood glucose (mmol/l) in participants.tsv (blood_glucose, "
+                                   "blood_glucose_ses-<session>, glucose)")
+        self.lumpedConstantSpin = qt.QDoubleSpinBox()
+        self.lumpedConstantSpin.setRange(0.1, 2.0)
+        self.lumpedConstantSpin.setDecimals(2)
+        self.lumpedConstantSpin.singleStep = 0.05
+        self.lumpedConstantSpin.value = normaldb.DEFAULT_LUMPED_CONSTANT
+        self.lumpedConstantSpin.toolTip = "The lumped constant of MRGlu (FDG, 0.65 by default)"
+        patlakRow.addWidget(self.mrGluCheck)
+        patlakRow.addWidget(self.lumpedConstantSpin)
+        patlakRow.setContentsMargins(0, 0, 0, 0)
+        self.mrGluWidget = qt.QWidget()
+        self.mrGluWidget.setLayout(patlakRow)
+        self.mrGluLabel = qt.QLabel("Glucose:")
+        form.addRow(self.mrGluLabel, self.mrGluWidget)
         windowRow = qt.QHBoxLayout()
         self.windowCheck = qt.QCheckBox("from")
         self.windowCheck.toolTip = (f"SUVR: the time window of the ratio; unticked, the last "
@@ -1146,19 +1206,27 @@ class HeaderForm:
         outer.addWidget(box)
         self.modelCombo.connect("currentIndexChanged(int)", lambda i: self._updateModel())
         self.windowCheck.connect("toggled(bool)", lambda on: self._updateModel(keepPrimary=True))
+        self.mrGluCheck.connect("toggled(bool)", lambda on: self._updateModel(keepPrimary=True))
         self._updateModel()
 
     def _updateModel(self, keepPrimary=False, primary=None):
         """The maps of the model picked and the settings it uses."""
         model = self.modelCombo.currentData or normaldb.DEFAULT_KINETIC_MODEL
-        maps = normaldb.KINETIC_MAPS[model]
+        maps = list(normaldb.KINETIC_MAPS[model])
+        if model == "Patlak" and self.mrGluCheck.checked:
+            maps.append("MRGlu")
         self.mapsLabel.text = ", ".join(maps)
         current = primary or (self.primaryMapCombo.currentText if keepPrimary else normaldb.PRIMARY_MAPS[model])
         self.primaryMapCombo.clear()
         self.primaryMapCombo.addItems(list(maps))
         self.primaryMapCombo.setCurrentIndex(max(0, self.primaryMapCombo.findText(current)))
         for widget in (self.tStarLabel, self.tStarSpin):
-            widget.visible = model == "LoganRef"
+            widget.visible = model in ("LoganRef", "Logan", "Patlak")
+        for widget in (self.bloodFoldersLabel, self.bloodFoldersEdit):
+            widget.visible = normaldb.isPlasmaModel(model)
+        for widget in (self.mrGluLabel, self.mrGluWidget):
+            widget.visible = model == "Patlak"
+        self.lumpedConstantSpin.enabled = bool(self.mrGluCheck.checked)
         for widget in (self.k2refLabel, self.k2refSpin):
             widget.visible = model in ("LoganRef", "SRTM2")
         self.k2refSpin.specialValueText = "Automatic" if model == "SRTM2" else "Not used"
@@ -1180,7 +1248,13 @@ class HeaderForm:
                   if model == "SUVR" and self.windowCheck.checked else {"startMinutes": None, "endMinutes": None})
         settings.update(primaryMap=self.primaryMapCombo.currentText, weighting=self.weightingCombo.currentData,
                         timeZero=self.timeZeroCombo.currentData, tStarMin=float(self.tStarSpin.value),
-                        k2ref=float(self.k2refSpin.value) if self.k2refSpin.value > 0 else None, window=window)
+                        k2ref=float(self.k2refSpin.value) if self.k2refSpin.value > 0 else None, window=window,
+                        endMin=float(self.endSpin.value) if self.endSpin.value > 0 else None,
+                        lumpedConstant=float(self.lumpedConstantSpin.value))
+        if normaldb.isPlasmaModel(model):
+            settings["bloodFolders"] = [f.strip() for f in self.bloodFoldersEdit.text.split(";") if f.strip()]
+        if model == "Patlak" and self.mrGluCheck.checked:
+            settings["maps"] = list(settings["maps"]) + ["MRGlu"]
         return settings
 
     def _setKinetics(self, settings, fixed=False):
@@ -1192,6 +1266,12 @@ class HeaderForm:
             combo.setCurrentIndex(max(0, combo.findData(value)))
         self.tStarSpin.value = float(settings["tStarMin"])
         self.k2refSpin.value = float(settings["k2ref"] or 0)
+        self.endSpin.value = float(settings.get("endMin") or 0)
+        self.bloodFoldersEdit.text = "; ".join(settings.get("bloodFolders") or [])
+        self.lumpedConstantSpin.value = float(settings.get("lumpedConstant") or normaldb.DEFAULT_LUMPED_CONSTANT)
+        self.mrGluCheck.blockSignals(True)
+        self.mrGluCheck.checked = "MRGlu" in (settings.get("maps") or ())
+        self.mrGluCheck.blockSignals(False)
         window = settings["window"]
         given = window.get("startMinutes") is not None and window.get("endMinutes") is not None
         self.windowCheck.blockSignals(True)
@@ -1204,7 +1284,8 @@ class HeaderForm:
         if fixed:
             for widget in (self.modelCombo, self.primaryMapCombo, self.weightingCombo, self.timeZeroCombo,
                            self.tStarSpin, self.k2refSpin, self.windowCheck, self.windowStartSpin,
-                           self.windowEndSpin):
+                           self.windowEndSpin, self.endSpin, self.bloodFoldersEdit, self.mrGluCheck,
+                           self.lumpedConstantSpin):
                 widget.enabled = False
 
     # --- modality, nuclide, tracer --------------------------------------------------------------------
@@ -1293,6 +1374,9 @@ class HeaderForm:
         self.ageModelCombo.enabled = self.ageModelCombo.count > 1
 
     def _updateReference(self):
+        if self.regionMethod() == fsr.FASTSURFER:
+            self.maskPath.visible = self.maskLabel.visible = False
+            return
         custom = self.referenceKey() == normaldb.REF_CUSTOM
         self.maskPath.visible = custom or self.predefined
         self.maskLabel.visible = custom or self.predefined
@@ -1364,11 +1448,55 @@ class HeaderForm:
             logging.warning("Neuro DB: could not read the regions of the region atlas", exc_info=True)
             return []
 
+    def regionMethod(self):
+        if not hasattr(self, "regionMethodCombo"):
+            return fsr.ATLAS
+        return self.regionMethodCombo.currentData or fsr.ATLAS
+
+    def _onRegionMethodChanged(self):
+        """FastSurfer: the structures as the reference regions, the cortex growth, no atlas / smoothing /
+        normalization; the atlas: as before."""
+        fastSurfer = self.regionMethod() == fsr.FASTSURFER
+        for widget in (self.segmentationCombo, self.groupingCombo, self.smoothingSpin):
+            widget.enabled = not fastSurfer
+        if hasattr(self, "normBox"):
+            self.normBox.enabled = not fastSurfer
+        self.growIntoCombo.blockSignals(True)
+        self.growIntoCombo.clear()
+        for key, title in (fsr.GROW_INTO if fastSurfer else normaldb.GROW_INTO):
+            self.growIntoCombo.addItem(title, key)
+        self.growIntoCombo.blockSignals(False)
+        self.growSpin.setRange(0, 5 if fastSurfer else 10)
+        if fastSurfer:
+            self.growSpin.value = fsr.DEFAULT_CORTEX_GROW_MM
+            self.growSpin.toolTip = ("Grow the cortical parcels of each subject's FastSurfer regions outward by this "
+                                     "distance (off by default: the regions as FastSurfer drew them).")
+        else:
+            self.growSpin.toolTip = ("Grow the regions into the unlabelled voxels around them (each voxel to the "
+                                     "nearest region, inside the brain mask), for the PET / SPECT resolution.")
+        self.growIntoCombo.enabled = self.growSpin.value > 0
+        self._fillReferences(keep="")
+
     def _fillReferences(self, keep=None):
         """The reference regions: whole brain, every region of the region atlas (sides merged), custom mask file;
-        keep (item data) or the one picked stays picked when it is still there, else a usual reference region."""
+        keep (item data) or the one picked stays picked when it is still there, else a usual reference region. A
+        FastSurfer database: its structures (sides merged)."""
         combo = self.referenceCombo
         if not combo.enabled and keep is None:          # fixed (a predefined database): left as it is
+            return
+        if self.regionMethod() == fsr.FASTSURFER:
+            current = keep if keep else combo.itemData(combo.currentIndex)
+            combo.blockSignals(True)
+            combo.clear()
+            for name in fsr.defaultReferenceNames():
+                combo.addItem(name, f"{normaldb.REF_ATLAS}:{name}")
+            index = combo.findData(current) if current else -1
+            combo.setCurrentIndex(max(0, index))
+            combo.blockSignals(False)
+            if hasattr(self, "maskPath"):
+                self.maskPath.visible = self.maskLabel.visible = False
+            if hasattr(self, "templateCredits"):
+                self._updateCredits()
             return
         current = keep if keep is not None else combo.itemData(combo.currentIndex)
         combo.blockSignals(True)
@@ -1450,20 +1578,34 @@ class HeaderForm:
         pick(self.spaceCombo, space)
         self.spaceCombo.blockSignals(False)
         self.spaceCombo.enabled = False             # fixed once the database is made
+        self.regionMethodCombo.blockSignals(True)
+        pick(self.regionMethodCombo, fsr.regionMethod(header))
+        self.regionMethodCombo.blockSignals(False)
+        self.regionMethodCombo.enabled = False      # fixed once the database is made
+        fastSurfer = fsr.isFastSurfer(header)
+        if fastSurfer:
+            self._onRegionMethodChanged()
         segmentation, grouping, _ = neuro.splitRegionAtlas(header.get("regionAtlas") or normaldb.DEFAULT_REGION_ATLAS)
-        self._fillSegmentations(keep=segmentation)
-        if self.segmentationCombo.currentData != segmentation:
+        if not fastSurfer:
+            self._fillSegmentations(keep=segmentation)
+        if not fastSurfer and self.segmentationCombo.currentData != segmentation:
             self.segmentationCombo.addItem(f"{segmentation} (not in the atlas folders)", segmentation)
             self.segmentationCombo.setCurrentIndex(self.segmentationCombo.count - 1)
-        self._fillGroupings(keep=grouping)
-        if self.groupingCombo.currentData != grouping:
+        if not fastSurfer:
+            self._fillGroupings(keep=grouping)
+        if not fastSurfer and self.groupingCombo.currentData != grouping:
             self.groupingCombo.addItem(grouping, grouping)
             self.groupingCombo.setCurrentIndex(self.groupingCombo.count - 1)
         reference = header.get("referenceRegion") or ""
         self._fillReferences(keep=f"{reference}:{header.get('referenceStructure') or ''}"
                              if reference == normaldb.REF_ATLAS else reference)
-        self.growSpin.value = float(header.get("regionGrowMm") or 0)
-        pick(self.growIntoCombo, normaldb.growInto(header))
+        if fastSurfer:
+            settings = fsr.fastSurferSettings(header)
+            self.growSpin.value = settings["cortexGrowMm"]
+            pick(self.growIntoCombo, settings["growInto"])
+        else:
+            self.growSpin.value = float(header.get("regionGrowMm") or 0)
+            pick(self.growIntoCombo, normaldb.growInto(header))
         norm = dict(normaldb.emptyNormalization(), **(header.get("normalization") or {}))
         for combo, key in ((self.normMethodCombo, "method"), (self.normEngineCombo, "engine")):
             pick(combo, norm.get(key) or "")
@@ -1624,6 +1766,13 @@ class HeaderForm:
             scanner=self.scannerEdit.text.strip(),
             description=self.descriptionEdit.toPlainText().strip(),
         )
+        if self.regionMethod() == fsr.FASTSURFER:
+            fields.update(regionMethod=fsr.FASTSURFER, regionAtlas=fsr.REGION_ATLAS, regionGrowMm=0.0,
+                          growInto=normaldb.GROW_NO_WM, smoothingFwhmMm=0.0, ageRegression=False,
+                          normalization=normaldb.emptyNormalization(),
+                          fastSurfer={"cortexGrowMm": float(self.growSpin.value),
+                                      "growInto": (self.growIntoCombo.itemData(self.growIntoCombo.currentIndex)
+                                                   or fsr.DEFAULT_GROW_INTO)})
         if self.predefined:
             fields["mapType"] = self.mapTypeCombo.currentText
         if self.mode == normaldb.DYNAMIC:
@@ -2006,6 +2155,13 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
             rows.append(("Regional statistics", "yes (stats/regions.json)" if nr.regionsPath(folder, header) else
                          "no (computed with the mean / SD when the CerebrA is in the atlas folder)"))
             rows.append(("3D-SSP projections", "yes (stats/ssp.npz)" if ssp.sspPath(folder, header) else "no"))
+        if normaldb.isDynamic(header):
+            try:
+                edited = normaldb.editedRegionsText(normaldb.readSubjects(folder))
+            except Exception:       # noqa: BLE001 - the details without it
+                edited = ""
+            if edited:
+                rows.append(("Regions edited by hand", edited))
         ages = header.get("subjectAges")
         if ages and ages.get("n"):
             rows.append(("Ages", f"{ages.get('mean')} ± {ages.get('sd')} ({ages.get('min')}-{ages.get('max')})"))
@@ -2300,6 +2456,12 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
         folder, header = self.selected()
         if not folder or header.get("kind") != normaldb.USER_DEFINED:
             return
+        if fsr.isFastSurfer(header):
+            slicer.util.infoDisplay(
+                f"'{header.get('name')}' is a FastSurfer database: its subjects' regional values and the volumes of "
+                "their structures are stored (subjects/<id>/), with no voxel maps. Its statistics and the comparison "
+                "with it come later.", windowTitle="Compute mean / SD")
+            return
         count = normaldb.subjectCount(folder, header)
         fwhm = float(header.get("smoothingFwhmMm") or 0)
         if normaldb.isDynamic(header):
@@ -2456,8 +2618,10 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
 
     # --- subjects: add, normalize again, template, natives ---------------------------------------------
     def _bidsPicker(self, form, label="BIDS folder:"):
-        """Folder and session rows of a form (state["folderEdit"], state["sessionCombo"]): the BIDS PET files of a
-        folder and the session picked (state["files"]); state["changed"] is called after each change."""
+        """Folder, session and subject rows of a form (state["folderEdit"], state["sessionCombo"],
+        state["subjectBox"]): the BIDS PET files of a folder, of the session picked and ticked in the subject list
+        (state["files"]); state["changed"] is called after each change. The list shows the participants.tsv group
+        (diagnosis, ...); subjects whose group is not a normal one (AD, MCI, patient, ...) start unticked."""
         from NeuroPETLib import staticneuro as sn
         folderEdit = _pathEdit(dirs=True)
         folderEdit.currentPath = str(qt.QSettings().value(SETTINGS_BATCH_FOLDER) or "")
@@ -2465,7 +2629,30 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
         sessionCombo = qt.QComboBox()
         sessionCombo.toolTip = "Session of the images (BIDS ses-), e.g. SUV"
         form.addRow("Session:", sessionCombo)
-        state = {"files": [], "all": [], "changed": lambda: None}
+        subjectBox = qt.QWidget()
+        boxLayout = qt.QVBoxLayout(subjectBox)
+        boxLayout.setContentsMargins(0, 0, 0, 0)
+        subjectList = qt.QListWidget()
+        subjectList.setMinimumHeight(140)
+        subjectList.setMaximumHeight(220)
+        subjectList.toolTip = ("The subjects of the session: only the ticked ones are added. The group is the "
+                               "participants.tsv's diagnosis / group column; subjects of another group than normals "
+                               "(control, healthy, ...) start unticked.")
+        boxLayout.addWidget(subjectList)
+        pickRow = qt.QHBoxLayout()
+        allButton = qt.QPushButton("All")
+        normalsButton = qt.QPushButton("Normals only")
+        normalsButton.toolTip = "Tick the subjects whose participants.tsv group is a normal one (control, healthy, ...)"
+        noneButton = qt.QPushButton("None")
+        for button in (allButton, normalsButton, noneButton):
+            pickRow.addWidget(button)
+        pickRow.addStretch(1)
+        boxLayout.addLayout(pickRow)
+        selectionLabel = qt.QLabel()
+        selectionLabel.wordWrap = True
+        boxLayout.addWidget(selectionLabel)
+        form.addRow("Subjects:", subjectBox)
+        state = {"files": [], "all": [], "choices": [], "changed": lambda: None}
 
         def scan(*args):
             root = folderEdit.currentPath
@@ -2484,14 +2671,56 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
 
         def pick(*args):
             session = sessionCombo.currentData
-            state["files"] = [f for f in state["all"] if sn.bidsSession(f) == session]
+            files = [f for f in state["all"] if sn.bidsSession(f) == session]
+            state["choices"] = sn.bidsSubjectChoices(files)
+            subjectList.blockSignals(True)
+            subjectList.clear()
+            for index, choice in enumerate(state["choices"]):
+                details = ", ".join(v for v in (choice["group"], choice["age"] and f"{choice['age']} y",
+                                                choice["sex"]) if v)
+                item = qt.QListWidgetItem(choice["subject"] + (f"  ({details})" if details else ""))
+                item.setFlags(item.flags() | qt.Qt.ItemIsUserCheckable)
+                item.setCheckState(qt.Qt.Checked if choice["normal"] else qt.Qt.Unchecked)
+                item.setData(qt.Qt.UserRole, index)
+                subjectList.addItem(item)
+            subjectList.blockSignals(False)
+            ticked()
+
+        def ticked(*args):
+            chosen = [state["choices"][subjectList.item(i).data(qt.Qt.UserRole)]
+                      for i in range(subjectList.count) if subjectList.item(i).checkState() == qt.Qt.Checked]
+            state["files"] = [c["path"] for c in chosen]
+            others = [c for c in chosen if not c["normal"]]
+            skipped = len(state["choices"]) - len(chosen)
+            text = f"{len(chosen)} of {len(state['choices'])} ticked"
+            if skipped:
+                text += f", {skipped} left out"
+            text += "."
+            if others:
+                text += (" <span style='color:#c0392b'>Ticked but not a normal group: "
+                         + ", ".join(f"{c['subject']} ({c['group']})" for c in others) + ".</span>")
+            selectionLabel.text = text
             state["changed"]()
+
+        def tickAll(rule):
+            subjectList.blockSignals(True)
+            for i in range(subjectList.count):
+                item = subjectList.item(i)
+                on = rule(state["choices"][item.data(qt.Qt.UserRole)])
+                item.setCheckState(qt.Qt.Checked if on else qt.Qt.Unchecked)
+            subjectList.blockSignals(False)
+            ticked()
 
         folderEdit.connect("currentPathChanged(QString)", scan)
         sessionCombo.connect("currentIndexChanged(int)", pick)
+        subjectList.connect("itemChanged(QListWidgetItem*)", ticked)
+        allButton.connect("clicked()", lambda: tickAll(lambda c: True))
+        normalsButton.connect("clicked()", lambda: tickAll(lambda c: c["normal"]))
+        noneButton.connect("clicked()", lambda: tickAll(lambda c: False))
         state["scan"] = scan
         state["folderEdit"] = folderEdit
         state["sessionCombo"] = sessionCombo
+        state["subjectBox"] = subjectBox
         return state
 
     def _atlasOrAsk(self, folder, parent=None):
@@ -2667,7 +2896,7 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
 
         def update(*args):
             isBids = sourceCombo.currentData == "bids"
-            for widget in (bids["folderEdit"], bids["sessionCombo"]):
+            for widget in (bids["folderEdit"], bids["sessionCombo"], bids["subjectBox"]):
                 rowVisible(widget, isBids)
             rowVisible(filesEdit, not isBids)
             rowVisible(tableEdit, not isBids)
@@ -2956,7 +3185,7 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
             return
         plan, planNotes = checked
         dialog, layout, buttons = _scrollDialog(f"Add series to '{header.get('name')}'", slicer.util.mainWindow())
-        dialog.resize(720, 600)
+        dialog.resize(720, 760)
         info = qt.QLabel(
             "Adds normal subjects from a BIDS folder of dynamic PET series (sub-<id>[_ses-<session>]_pet.nii[.gz] "
             "4D, with the .json of its frame times; participants.tsv for age and sex). Each series goes through the "
@@ -3177,7 +3406,9 @@ class NeuroPETDatabaseManagerWidget(ScriptedLoadableModuleWidget):
         for subject in subjects:
             text = (f"{subject.get('id')}  (age {subject.get('age') or '?'}, {subject.get('sex') or '?'}, "
                     + ("reference k2' " if normaldb.isDynamic(header) else "reference mean ")
-                    + f"{subject.get('referenceMean') or '?'})")
+                    + f"{subject.get('referenceMean') or '?'}"
+                    + (f"; regions edited, manual reference {subject.get('referenceVolumeMl') or '?'} mL"
+                       if normaldb.subjectRegionsEdited(subject) else "") + ")")
             item = qt.QListWidgetItem(text)
             item.setData(qt.Qt.UserRole, subject.get("id"))
             listWidget.addItem(item)

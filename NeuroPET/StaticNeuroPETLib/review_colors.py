@@ -14,7 +14,8 @@ from NeuroWorkflowLib.base import _ijkToRas, _percentiles, _vtkMatrix
 from NeuroWorkflowLib.scenestate import unsaved
 from NeuroPETLib import neuroreview as nr, ssp
 
-from StaticNeuroPETLib.constants import NO_SCORE_COLOR_NODE, NO_SCORE_COLORMAP, SCORE_COLOR_NODE, STEP_REVIEW
+from StaticNeuroPETLib.constants import NO_SCORE_COLOR_NODE, NO_SCORE_COLORMAP, SCORE_COLOR_NODE, STEP_REVIEW, \
+    REVIEW_OWN_COLORMAPS, REVIEW_PET_COLOR_NODE
 
 
 class ReviewColorsMixin:
@@ -81,7 +82,9 @@ class ReviewColorsMixin:
     @staticmethod
     def _rgbOf(label):
         """256 x 3 RGB (0..1) of a color map of colormaps.LABELS or a Slicer color table (by name)."""
-        colors = colortables.table(label)
+        colors = nr.colorTable(REVIEW_OWN_COLORMAPS[label]) if label in REVIEW_OWN_COLORMAPS else None
+        if colors is None:
+            colors = colortables.table(label)
         if colors is None:
             colors = nr.colorTable(label)
         if colors is not None:
@@ -218,7 +221,7 @@ class ReviewColorsMixin:
         if display is None:
             volume.CreateDefaultDisplayNodes()
             display = volume.GetDisplayNode()
-        display.SetAndObserveColorNodeID(colormaps.colorNodeForLabel(self.petColorCombo.currentText).GetID())
+        display.SetAndObserveColorNodeID(self._petColorNode(self.petColorCombo.currentText).GetID())
         display.SetAutoWindowLevel(False)
         low, high = self.petWindowRange.minimumValue, self.petWindowRange.maximumValue
         display.SetWindowLevelMinMax(low, max(high, low + 1e-6))
@@ -231,6 +234,13 @@ class ReviewColorsMixin:
             display.SetLowerThreshold(low + 0.02 * (high - low))
             display.SetUpperThreshold(float(self.petWindowRange.maximum) * 10.0 + 1.0)
         self._applyPeelWindows()
+
+    def _petColorNode(self, label):
+        """The color node of a PET row color map: the review's own (Rainbow, Turbo) made here as a table node, the
+        others PET4D's."""
+        if label in REVIEW_OWN_COLORMAPS:
+            return self._sspColorNode(ssp.surfaceColors(self._rgbOf(label)), REVIEW_PET_COLOR_NODE)
+        return colormaps.colorNodeForLabel(label)
 
     def _greyPet(self):
         """The PET in grey under the score slices: a second volume node sharing the PET's voxels (no copy), with the
@@ -268,22 +278,38 @@ class ReviewColorsMixin:
         display.SetWindowLevelMinMax(low, max(high, low + 1e-6))
         return node
 
+    def _mrRowVolume(self):
+        """The MR of the slice layouts' top row: the patient's T1 with FastSurfer regions (Burak 2026-12-17), else
+        None (no MR row)."""
+        if not hasattr(self, "_fastSurferReview") or not self._fastSurferReview():
+            return None
+        node = self.anatomy() if hasattr(self, "anatomy") else None
+        return node if node is not None and slicer.mrmlScene.IsNodePresent(node) else None
+
+    def _anatomyWindowVolume(self):
+        """The volume of the image window (fusion box): the fusion image, else the MR row's."""
+        return self._fusionVolume() or self._mrRowVolume()
+
+    def _ensureAnatomyWindow(self, anatomy):
+        """The image window set from anatomy's values once per volume (1st - 99.5th percentile)."""
+        if anatomy is None or getattr(self, "_anatomyWindowFor", None) is anatomy:
+            return
+        self._anatomyWindowFor = anatomy
+        low, high = _percentiles(anatomy, 1.0, 99.5)
+        self.anatomyWindowRange.blockSignals(True)
+        self.anatomyWindowRange.minimum = min(low, 0.0)
+        self.anatomyWindowRange.maximum = high * 1.5 if high > 0 else high + 1.0
+        self.anatomyWindowRange.setValues(low, high)
+        self.anatomyWindowRange.blockSignals(False)
+        self._applyAnatomyDisplay()
+
     def _onFusionChanged(self):
-        anatomy = self._fusionVolume()
-        if anatomy is not None and getattr(self, "_anatomyWindowFor", None) is not anatomy:
-            self._anatomyWindowFor = anatomy
-            low, high = _percentiles(anatomy, 1.0, 99.5)
-            self.anatomyWindowRange.blockSignals(True)
-            self.anatomyWindowRange.minimum = min(low, 0.0)
-            self.anatomyWindowRange.maximum = high * 1.5 if high > 0 else high + 1.0
-            self.anatomyWindowRange.setValues(low, high)
-            self.anatomyWindowRange.blockSignals(False)
-            self._applyAnatomyDisplay()
+        self._ensureAnatomyWindow(self._anatomyWindowVolume())
         self._applyPetDisplay()
         self._assignReviewViews()
 
     def _applyAnatomyDisplay(self):
-        anatomy = self._fusionVolume()
+        anatomy = self._anatomyWindowVolume()
         if anatomy is None:
             return
         display = anatomy.GetDisplayNode()
